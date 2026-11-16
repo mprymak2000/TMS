@@ -96,13 +96,14 @@ backend/
                    # inherits _Input (extra="forbid") — see "Strict request bodies" below
   initialize_database.py  # Local-only seed script (gitignored, real data) — see initialize_database.example.py for the committed template
   booking_utils.py # _ensure_occurrence / _ensure_occurrence_by_token — materializes a series occurrence on demand, idempotent
-  billing.py       # Bookings + charges -> invoice lines. resolve_price (the Price catalog),
-                   # booking_amount / series_occurrence_amount (the latter prices a virtual occurrence),
-                   # the claim mechanism (move_claim / release_line), money() at the Decimal boundary
+  billing.py       # Bookings + charges -> invoice lines. resolve_price (the Price catalog), booking_amount,
+                   # billable() / billable_item() (SQL filters), the calendar and subscription drafts,
+                   # set_invoice_lines (picking), money() at the Decimal boundary
   policy.py        # get_cancel_action / get_reschedule_action — reads a row's own frozen policy columns
   tasks.py         # Procrastinate app + periodic jobs: extend_all_series (daily 2am), draft_lessons
-                   # (Sun 6am, gated by a TODO), draft_invoices (1st 3am, fans out one job per payer,
-                   # gated by Settings.billing_automation_enabled). Reminder emails not built.
+                   # (Sun 6am, gated by a TODO), draft_all_calendar_invoices (1st 3am, one job per payer)
+                   # and draft_all_subscription_invoices (daily 3am, one job per due cycle), both gated
+                   # by Settings.billing_automation_enabled. Reminder emails not built.
   worker.py        # Procrastinate worker entry point
   routers/
     contacts.py               # CRUD for people; the one place a person's details change. Also the
@@ -117,9 +118,9 @@ backend/
     booking_link_availability.py  # Links tutor+schedule to a booking link (junction table); PUT only updates schedule_id
     available_slots.py        # GET /available-slots — separate router, own prefix (see Key Business Logic below)
     bookings.py               # Full booking CRUD + Google Calendar integration
-    invoices.py               # Invoice list/detail, generate + ad-hoc create, status/payment, line
-                              # adjust/remove, and PUT /lines for picking what's on a draft
-    invoice_items.py          # Charges with no booking behind them — recorded before a draft exists
+    invoices.py               # Invoice list/detail, POST /calendar (a month's calendar drafts) + ad-hoc
+                              # create, status/payment, line adjust/remove, PUT /lines for picking
+    invoice_items.py          # Charges with no booking behind them, optionally for one attendee
     prices.py                 # The shared Price catalog: list, /usage, /supersede (raise + repoint)
     settings.py                # Business-wide singleton settings (business_timezone,
                               # billing_automation_enabled); get-or-create pattern
@@ -193,7 +194,7 @@ docker-compose.yml # PostgreSQL service with named volume
 - `*Response` — what the API returns; includes computed/DB fields like `id`, `fee`, `tutor_payout`
 - `fee_override` / `tutor_pay_override` exist only in schemas (excluded from `model_dump` before passing to ORM)
 - `EnrollmentInput` is the one enrollment body, used by both `PUT /contacts/{id}/enrollment` and nested on `ContactUpdate` — an upsert has no create/update split
-- `start_date` and `is_active` are on Enrollment — `start_date` uses first-of-month convention for month/year tracking
+- Enrollment stints carry `started_at`/`ended_at` (UTC timestamps, like bookings; the frontend converts)
 - `first_name`/`last_name` are not in `TutorUpdate` (immutable)
 
 **Bulk create** (`POST /lessons/bulk_create`): validates all enrollment/tutor IDs upfront using dict lookups (O(1)), then `db.add_all()` atomically. Returns 404 if any ID is invalid — entire batch rejected.
@@ -286,8 +287,9 @@ docker-compose.yml # PostgreSQL service with named volume
 ```
 contacts          id, email (unique, nullable), first_name, last_name, phone, verified_at, created
 contact_managers  manager_id, managed_id      who may book for whom; unique pair, CHECK not-self
-enrollments       id, contact_id -> contacts (CASCADE), started_on, ended_on (null = open),
-                  rate_id -> prices, payer_id, grade, birthday   one open stint per contact
+enrollments       id, contact_id -> contacts (CASCADE), started_at, ended_at (UTC; null = open),
+                  rate_id -> prices (NOT NULL), included_minutes, overage_rate_id -> prices,
+                  payer_id, grade, birthday                       one open stint per contact
 prices            id, amount, unit, archived_at, created         immutable; shared by many
 bookings          payer_id NOT NULL, attendee_id NOT NULL -> contacts   (both indexed, facet keys)
 booking_series    same pair
@@ -320,9 +322,9 @@ untouched, never delete. The old `/students` router is gone; there is no enrollm
 A one-off consultation attendee is a contact with no enrollment, which is what lets someone book
 without anyone inventing a rate. Siblings at different rates is why rate sits on the attendee rather
 than the payer. `Booking` points at `Contact`, never at `Enrollment` — enrollment is one hop away,
-and only when a rate is needed. Rate resolution is `fee_override ?? (hrs × enrollment.rate.amount) ??
-(hrs × link.price.amount)`, both reached through `prices` rows — and for a *booking* both pointers are
-frozen onto the row at creation rather than resolved at billing time (see "Prices are immutable rows"). Admin-created: a guest can't supply a rate, and `Lesson.enrollment_id` is NOT
+and only when a rate is needed. A booking is priced at invoice time as `charge ?? (attendee's stint
+covering its start ? that stint's rate : link price)`, both reached through `prices` rows (see "Billing
+and invoicing"). Admin-created: a guest can't supply a rate, and `Lesson.enrollment_id` is NOT
 NULL. (Renamed from `Student` — tutoring-specific in a product also meant for therapy, training and
 coaching. The frontend still says "student" in Lessons copy.)
 
@@ -644,54 +646,101 @@ The series pair carries **no notice window** on purpose. "24 hours' notice" is a
 
 **Booking contact rules**: at least one email (student or parent) AND at least one phone required. Enforced at both router and DB (`CheckConstraint`) level.
 
-**Billing and invoicing** (`billing.py`) — a claim-based sweep, no refresh, no adjustment table, nothing holding a source still. This is the third design: refresh plus a separate `InvoiceAdjustment` table was built and torn out, then write guards on the sources were built and torn out. Read "Why there's no refresh" and the write-guard note below before touching this code — both teardowns are the reason the current shape is this small, and the second one came from reading competitors' APIs rather than reasoning about it.
+**Billing and invoicing** (`billing.py`) — lines point at what they bill; bookings and items know
+nothing about invoicing. This is the fourth design: refresh plus an `InvoiceAdjustment` table, write
+guards on sources, and a claim (`invoice_id` on bookings/items) were each built and torn out. The
+claim is why the current shape exists: it gave a booking two paths to its invoice, so every booking
+change (reschedule, cancel, series edit) needed its own rule for the draft.
 
 ```
-bookings + invoice_items (raw, claimable)  ->  one sweep  ->  invoice_lines (frozen)  ->  invoice
+InvoiceLine.booking_id      -> Booking       unique where not null
+InvoiceLine.invoice_item_id -> InvoiceItem   unique where not null
+InvoiceLine.enrollment_id   -> Enrollment    the subscription fee line
 ```
 
-**Bookings and `InvoiceItem`s are polymorphic implementations of one claim-based lifecycle.** Both carry their own `invoice_id` (nullable FK to `invoices`, set once swept, `SET NULL` on delete) — the single mechanism that decides "is this still owed, or already billed." A booking's eligibility is additionally bounded by a period if the invoice has one (`start` falling in `[period_start, period_end)`); an `InvoiceItem` has no date at all and is eligible the moment it's pending, in any invoice, period or ad-hoc — verified against Stripe's own pending-invoice-item sweep, which has no date logic either. Neither source is ever "live" relative to an invoice that already exists — the sweep runs once, claims what it finds, and never revisits it. There's no separate matching logic between the two sources; one function (`_lines_for_payer`) handles both, the only branch being whether a period bound applies.
+**Billed means a line points at it.** `~Booking.invoice_line.has()` is "not billed"; the partial
+unique indexes make double billing impossible at the database level. Deleting a line makes its source
+billable again — there is no release step.
 
-**Generation is create-only, same guard as always: an invoice already existing for a payer+period means this already ran.** For an ad-hoc (no-period) invoice there's no such guard — `UniqueConstraint(payer_id, period_start)` already lets any number of ad-hoc invoices coexist per payer for free, because SQL never treats two `NULL`s as equal.
+**One question routes every booking: was the attendee on a subscription stint when it started?**
+`Booking.covering_stint` (view-only relationship, no column) is the attendee's stint covering
+`start`; its rate's unit decides.
 
-**A blanket ad-hoc sweep stops at `now`; billing ahead requires naming the sessions.** Unbounded, `POST /invoices/` with just a `payer_id` billed every occurrence a finite series had already materialized — a year-long weekly series is 52 rows, all of them claimed, so the whole engagement read as settled. Delivered-only is the default; passing `booking_ids` lifts the time bound, which is how you collect before a session (the point being that late cancellations still owe you). A period invoice is unaffected: its window is explicit.
+| | Subscription (`per_month` stint) | Everything else (hourly, per session, not enrolled) |
+|---|---|---|
+| Invoice | that stint's, one per cycle, anniversary of `started_at` | the payer's calendar invoice for the month (all attendees), or ad hoc |
+| Price | fee line + each booking against `included_minutes`: $0, then overage; one crossing the limit splits | `charge ?? (covering stint ? its rate : link price)` |
+| Found by | the subscription draft's own query | `billable()` — excludes subscription bookings |
 
-**A second, separate guard blocks a *new* period invoice from overlapping an existing one for the same payer.** This isn't the same thing as the claim — the claim stops the same *booking* from being billed twice; this stops a *subscription fee* (see below) from being billed twice across two overlapping-but-different date ranges, which the claim alone can't catch since the fee isn't tied to any one row the way a booking is. Rejected outright at invoice-creation time, no partial-overlap math, no proration question — there's no legitimate reason to ever want two period invoices covering overlapping ranges for one payer; catching up on something missed is always the ad-hoc path (explicit `booking_ids`/`item_ids`, no period), never a second overlapping period invoice.
+- **Past only.** Every sweep is `start < now`; nothing bills ahead. Prepayment, if ever, is its own feature.
+- **Priced at invoice time, from the stint.** The booking keeps only `price_id` (the link's) and
+  `charge`. Backdating a stint reprices its unbilled bookings.
+- **`charge` means the same everywhere:** bill exactly this, on its own line, `$0` included (a visible
+  waiver). On a subscription a charged booking uses none of the allowance — that's how a cancellation
+  is forgiven. Cancelled bookings otherwise count against it; rescheduled-away rows don't. No rollover.
+- **Items** carry an optional `attendee_id` and route like a booking dated at `created`
+  (`InvoiceItem.covering_stint`); payer-level items go on the payer's first invoice of either kind.
+  `billable_item()` is the non-subscription filter.
+- **Periods** are worked out in business time (`_month_bounds`, `_cycle_bounds`; months via
+  `relativedelta`, so a 31st start falls on the last day of shorter months) and stored as UTC
+  `DateTime(timezone=True)`. Display them in the business timezone, not the browser's.
 
-**No `invoice_type` column, and no `POST /bookings/{ref}/invoice`.** Both were designed and dropped. A one-off is just an invoice with no period — `POST /invoices/` with `payer_id` and optional `booking_ids`/`item_ids` — and since `UniqueConstraint(payer_id, period_start)` never collides on `NULL`, any number of them can coexist with the month's. So "is this a one-off" is already answered by `period_start IS NULL`; a column storing the same fact could only drift from it. The per-booking route went too: it reduces to the general one with one id in `booking_ids`, and a guest booking three sessions at once almost certainly wants one invoice rather than three.
+**Duplicates are stopped by the database, not a guard.** `Invoice.subscription_enrollment_id` (null on
+calendar and ad-hoc invoices) plus two partial unique indexes, both ignoring voided invoices:
+`(subscription_enrollment_id, period_start)` and `(payer_id, period_start) WHERE
+subscription_enrollment_id IS NULL`. Ad-hoc invoices have no period, and NULLs never collide. This
+replaced the overlap check and the advisory lock. `_save` turns the violation into `InvoiceExists`:
+automation skips it, a person asking gets a 409.
 
-**The guard is payer-scoped, not per-enrollment** — same scope as "one invoice per payer per period" always was. A payer with two enrolled kids gets one consolidated invoice covering both monthly fees together; it's not possible to generate two separate period invoices for the same payer even if conceptually they're for different kids. If a second kid's charge becomes eligible after the first invoice for that period already exists, the fix is delete-and-regenerate (sweeps both fresh) or the ad-hoc path for just that kid's `booking_ids` — never a second period invoice for the same payer.
+**Drafts.** `draft_calendar_invoice` and `draft_subscription_invoice` are the two sweeps; ad hoc is
+`POST /invoices/` with picked `booking_ids`/`item_ids`. `set_invoice_lines` (`PUT /invoices/{id}/lines`,
+the picker) takes the complete desired set — dropped lines are deleted, new ones built, unchanged ones
+keep their adjustments. **A subscription invoice's bookings and fee are fixed:** they're priced against
+each other, so unticking one would leave the split wrong. Only its charges can be picked or removed;
+corrections there are a credit or debit item.
 
-**Why there's no refresh.** The original design kept a draft perpetually "live" — `refresh_invoice` destroyed and rebuilt every line from current data on demand, and a separate `InvoiceAdjustment` table existed purely to let an admin's override survive that rebuild. Both are gone. The reasoning that got us there, in order:
-1. **A draft that silently recomputes between review and finalize is the actual danger**, not staleness itself — sending something the reviewer never saw is worse than sending something slightly out of date. Any design where finalize (or even just *viewing*) silently re-derives values fails this.
-2. **Of the platforms checked, only Lago re-derives a draft's lines — everyone else freezes them at creation.** (An earlier version of this file claimed *none* of them do, Lago included. That was wrong: Lago's grace period exists precisely so drafts can be corrected, source changes mark a draft `ready_to_be_refreshed`, and `adjusted_fees` is a separate table so a human's override survives the rebuild. Lago's model is coherent — bounded draft lifetime, staleness flag, refresh on request — it's just a different one, and it needs the machinery we tore out. Stripe, QuickBooks, Square, Xero and Cliniko all freeze.) A line, once generated, is frozen; corrections are always a *new*, separate, additive fact (a discount field, a reversing usage event, a balance-ledger entry), never a retroactive rewrite of the original computation. Stripe's own metered-billing correction pattern confirms this at the most granular level: fix wrong usage by reporting a *negative* usage event, never by editing the original one or the resulting line.
-3. **So `InvoiceLine.amount` just stops being something that gets regenerated, full stop.** It's computed once, at generation, from whatever `booking_amount`/`item.amount` said at that moment, and nothing — no refresh, no finalize-time recompute, no background sweep — ever touches it again. If something needs to change, the only lever is delete-the-draft-and-generate-again (a fresh snapshot), never an in-place partial rebuild.
-4. **With nothing left to protect an override from, the separate adjustment table has no job.** `InvoiceLine` gets two new columns instead: `adjustment_amount` and `adjustment_percent`, both nullable, mutually exclusive via CHECK — same shape this codebase already uses for "one concept, two representations" (`count`/`until` on a recurrence; `rate`/`rate_unit` and `price`/`price_unit` were the other examples until they became `prices` rows), not a new pattern. The charged total is always `amount` adjusted by whichever one is set; `amount` itself is never overwritten. Checked against four platforms' actual API shapes before building this way: Stripe's `amount` (flat, for the general one-off-correction case — its separate `discounts`/`Coupon` system is for reusable promo codes, a different feature, not what this is), QuickBooks' `DiscountLineDetail`, Square's `OrderLineItemDiscount` (confirmed inline and order-scoped, *"not a standalone reusable entity"* — has its own flat-or-percent shape), Xero's `DiscountAmount`/`DiscountRate` (confirmed mutually exclusive, same CHECK-constraint shape we already use). Only Lago has a genuinely separate table; everyone else keeps it on the line. This is also what makes "was $X, now $Y" trivial to show — `amount` is always the "was," the adjusted total is always the "is," with no history table needed.
-5. **A line is fully, directly editable, forever, with no protection machinery.** (Lago is again the exception — its overrides need `adjusted_fees` to survive a refresh. Nothing here refreshes, so nothing needs protecting.) A line's `description`/`amount` are still never writable; the adjustment fields are. What *did* arrive is membership editing, because the draft reviewer has to be able to pick what's on the invoice: `PUT /invoices/{id}/lines` takes the complete desired `booking_ids`/`item_ids` (full replacement, diffed server-side — newly listed ids get claimed and a line built, dropped ids go through `release_line`, unchanged ones keep their adjustments), and `DELETE /invoices/{id}/lines/{line_id}` drops one and releases it. The monthly line isn't in that set — it isn't optional on a period invoice.
+**Reschedule never touches invoices.** A line keeps pointing at the booking its snapshot came from.
+Repointing it at the replacement row would leave it showing one booking's data while pointing at
+another. The diff (below) flags the old line as gone and the replacement as new.
 
-**Nothing holds a source still, and a draft is allowed to go stale.** Write guards on `Booking.charge` and on an enrollment's rate/stint were built — 409 while claimed by a draft, with an explicit release to override — and then removed. They couldn't corrupt anything in the first place, since a line's `amount` is frozen at generation and never re-read; all they did was reject ordinary admin work mid-flow. No platform checked guards this: Cliniko marks the appointment invoiced and leaves editing alone. So the accepted residual is that a draft can show yesterday's numbers, with three ways it happens — editing a charge, changing a rate, or a session moving. The fix is to delete the draft and generate again, which re-reads everything.
+**Lines are snapshots.** Amount, description and `booking_start`/`booking_end` are captured once.
+Corrections live on the line as `adjustment_amount` / `adjustment_percent` (nullable, mutually exclusive
+via CHECK), so `amount` is always the "was" and the adjusted total the "is". Checked against Stripe
+(`amount`), QuickBooks (`DiscountLineDetail`), Square (`OrderLineItemDiscount`, inline, not reusable)
+and Xero (`DiscountAmount`/`DiscountRate`, mutually exclusive); only Lago has a separate table, because
+it re-derives drafts.
 
-**Cancelling never touches an invoice**, one occurrence or a whole series. The line stands with its frozen amount (`booking_id` nulls out when a series hard-deletes the row) and the admin removes it if it shouldn't be there. Deliberately not automatic: a customer can reach both cancel routes, and a client shouldn't be silently editing your draft. The sweep separately won't *pick up* a cancelled booking unless it carries a `charge` — which is the late-cancellation fee, and the only way a cancelled session bills. `is_no_show` is a record for reporting, never a billing input; a no-show bills because its status stays `confirmed`.
+**Planned, not built (Phase 3 of the invoice redesign): drift is detected, never silently fixed.** On
+load and at finalize, diff every draft line against its source — changed, gone (deleted, rescheduled
+away, cancelled with no charge, moved out of the period, now under a subscription), new (period invoices
+only). Refresh applies the whole diff; finalize is blocked until it's clean. Void clears the lines'
+source pointers so the bookings can be reissued. A missed-bookings view lists unbilled past bookings in
+already-invoiced periods. Until then: void doesn't release, and a stale draft is fixed by deleting it.
 
-**What is *not* accepted is drift that double-bills**, which is the one thing a frozen line can't absorb. That's what the claim (`invoice_id`) prevents, and why it has to follow a session when a reschedule replaces its row — see `move_claim`, and `release_draft_claims` for the series paths that hard-delete future occurrences.
+**Cancelling never touches an invoice.** A cancelled booking bills only if it carries a `charge` (the
+late-cancel fee) on the calendar path; on a subscription it uses allowance unless waived with `charge = 0`.
+`is_no_show` is a record for reporting, never a billing input.
 
-**Nothing flags a stale draft today.** Lago's `ready_to_be_refreshed` is the precedent if that turns out to matter in practice; deliberately not built on spec, since the guards were a real cost and staleness is so far hypothetical. See `tms-roadmap`.
+**What's billable is a filter on the bookings collection, not an endpoint of its own.** The picker uses
+`GET /bookings/?unbilled=true&payer_ids=X` (renamed `billable` in Phase 4) and
+`GET /invoice-items/?billable=true`. Stripe does the same (`?customer=X&pending=true` on invoice items).
 
-**Releasing a claim happens from the invoice side only.** `DELETE /invoices/{id}/lines/{line_id}` drops one line and un-claims its source; `PUT /invoices/{id}/lines` takes the full desired membership and releases whatever it drops. Both go through `release_line`, and both leave the source billable again — the same shape as QuickBooks' "Remove" on a linked transaction, which *"unlinks time from an invoice while keeping the Time Entry intact."* There is no source-side override any more; it existed only to escape the write guards, which are gone.
+**Automation drafts, never finalizes.** `Settings.billing_automation_enabled` gates both jobs:
+`draft_all_calendar_invoices` (1st, 3am) fans out one job per payer from `calendar_payers`;
+`draft_all_subscription_invoices` (daily, 3am) fans out one per stint from `due_subscription_cycles`
+— the cycle before the current one, inside the stint, with no invoice yet (voided included, so a void
+isn't silently redrafted). Due dates are derived, not stored (Lago's shape; Stripe stores
+`current_period_end`). A daily sweep rather than self-scheduling jobs: a broken chain stops billing
+silently, and edits would have to chase the queue. `POST /invoices/calendar` is the same calendar
+sweep on demand.
 
-**What's billable is a filter on the bookings collection, not an endpoint of its own.** `GET /invoices/candidates` was built and dropped: the admin picking lines wants the same list the timeline already returns, with the same filters, facets and cursor. So `GET /bookings/?unbilled=true&payer_ids=X` narrows to unclaimed, chargeable sessions and each row carries a `would_bill` — what it *would* cost if invoiced now, computed and never stored. Stripe does the same thing (`?customer=X&pending=true` on invoice items), and a parallel endpoint would have been a second implementation of filtering and pagination that drifts.
+**No payment collection, for now:** no due dates, no dunning, no credit notes. `payment_status` is set by hand.
 
-Rows priced at `None` are dropped rather than listed, since a session covered by a monthly plan would claim with no line. That filter runs in Python after the fetch, which is why the unbilled branch is the one that doesn't cap its query in SQL — capping first would hand back a short page.
-
-**The invoicing API takes refs, not integer PKs, and a virtual occurrence is materialized by being invoiced.** `InvoiceCreate.booking_ids` and `InvoiceSourcesUpdate.booking_ids` are `list[str]` of `public_id`s, resolved through `_resolve_booking_refs` → `resolve_ref`. So `unbilled=true` lists an indefinite series' **virtual** occurrences too — each one unclaimed by construction, priced through `series_occurrence_amount` off the series row — and putting one on an invoice is a genuine write intent, exactly like reschedule or cancel, so that's the moment it becomes a real `Booking`. This is what makes billing ahead work for a recurring client without `extend_all_series` having run yet. `InvoiceLineResponse.booking_ref` is the way back: the picker keys on refs on both sides, so a line already on the invoice merges with the unbilled list instead of looking addable.
-
-**The monthly `per_month` fee is generated straight from the enrollment's price, with no intermediate row.** A middle design materialized it as an `InvoiceItem` per period (so it could carry a claim of its own and be discounted independently) and was torn back out: both justifications had already been met elsewhere — the period-overlap guard above is what stops it being billed twice, and `InvoiceLine.adjustment_amount` is what discounts it without touching the client's standing price. Stripe generates subscription lines directly from the subscription too, with no staging object in between. So `_lines_for_payer` appends one `InvoiceLine` per active monthly enrollment with `enrollment_id` set, and `InvoiceItem` is back to being only for charges with nothing to hang off. `InvoiceLine.enrollment_id` is set by that path and no other, so "a line points at this enrollment" means "this invoice carries its monthly fee".
-
-**Prices are immutable rows in one shared table, pointed at — never scalar columns.** `prices` is `(amount, unit, archived_at, created)`, where `unit` is `per_session | per_hour | per_month`. `Enrollment.rate_id` and `BookingLink.price_id` point at one; `Booking` and `BookingSeries` each carry **both** `price_id` and `rate_id`, frozen at creation. A row's `amount`/`unit` are never updated — a price change inserts a new row and repoints whoever should move.
+**Prices are immutable rows in one shared table, pointed at — never scalar columns.** `prices` is `(amount, unit, archived_at, created)`, where `unit` is `per_session | per_hour | per_month`. `Enrollment.rate_id` / `overage_rate_id` and `BookingLink.price_id` point at one; `Booking` and `BookingSeries` carry the link's `price_id`, copied at creation. A row's `amount`/`unit` are never updated — a price change inserts a new row and repoints whoever should move.
 
 Three things fall out of that, and each one is why it's built this way:
 
-- **A raise can't reprice the past.** A booking resolves the row that was in effect when it was created, so editing a rate in March leaves February's unbilled sessions alone. Before this, `_line_amount` read `enrollment.rate` and `booking_link.price` *live at sweep time* — so a booking made in January and invoiced in February billed at February's price. Same class of bug on both sides, now closed on both.
+- **A rate change reaches every unbilled booking under that stint.** Price is looked up at invoice time from the covering stint, so repointing a stint's `rate_id` (including via `/supersede`) applies to all of its bookings not yet billed. Billed ones are snapshots and don't move. To leave earlier bookings on the old rate, start a new stint from the change date. (An earlier design froze `rate_id` onto each booking at creation; dropped, because it made backdating impossible and gave a booking a second source of truth for its price.)
 - **A bulk change is one statement.** `resolve_price` dedupes by `(amount, unit)` among live rows, so ten clients on 100/month genuinely share one row — `UPDATE enrollments SET rate_id = <new> WHERE rate_id = <old>`. That dedup is load-bearing, not tidiness: without it the "bulk" change is a loop over clients.
 - **Grandfathering is free.** `POST /prices/{id}/supersede` takes `exclude_enrollment_ids`; anyone omitted from the repointing UPDATE stays on the old row, which keeps resolving and just stops being offered. The old row archives only if nobody was left on it.
 
@@ -703,17 +752,9 @@ Three things fall out of that, and each one is why it's built this way:
 
 The wire format is unchanged by all of this — `EnrollmentResponse` and `BookingLinkResponse` still emit flat `rate`/`rate_unit` and `price`/`price_unit`, flattened off the relationship with a `computed_field`, plus the new ids. Inputs still take an amount and a unit, which the routers resolve through `resolve_price`.
 
-**What counts as "covered" by the monthly fee is a separate question from the fee's own lifecycle, answered by `BookingSeries.covered_by_enrollment_id`** (a real FK, not the old bare `covered_by_subscription` boolean). The invariant: the *subscription* is the one that asserts what it covers — ownership of that fact belongs to the paying side, never the covered thing self-declaring. Physically the FK still lives on the series (the "many" side, standard for a one-subscription-covers-many-series relationship — no join table needed), but it's edited from the enrollment's side and can't exist without pointing at a real, specific enrollment, so it can't go stale the way a bare boolean could (no enrollment, no coverage, no silent drift if the enrollment closes). Same shape Stripe uses for `Subscription` → `SubscriptionItem`: the FK lives on the item, but you configure it from the subscription. This only answers *which specific series* count as included — a genuinely different, harder business model than "unlimited" (which needs no linking at all — every booking under that enrollment is just free) or usage-with-a-quota (a running-total-vs-threshold check, not a membership check). Don't generalize this mechanism to those without re-deriving it; they're structurally different coverage checks, not variations on this one.
-
-**Automation generates drafts, never finalizes.** `Settings.billing_automation_enabled` gates `tasks.draft_invoices` (cron `0 3 1 * *`); when on, it computes last calendar month and **fans out one `draft_invoice_for_one` job per payer**, the same shape `extend_all_series` uses, so one payer whose invoice fails can't block everyone queued behind them and each retries independently — a payer silently not invoiced is money not collected. (The inline loop lives on as `generate_invoices`, which is what `POST /invoices/generate` needs, since a request has to return the list.) A draft sitting unreviewed blocks nothing — nothing guards a source, so it costs only the claim. Finalizing stays a deliberate, separate, human action — reviewing before committing real charges to real clients is the actual safety net a brand-new billing system needs, not a staleness guard.
-
-**One invoice per payer per period, consolidating everyone they pay for** — unchanged from the original design. `payers_with_activity` finds the set and `draft_invoice_for_payer` is the per-payer unit, committing on its own so one bad payer costs only their invoice.
-
-**No payment collection, for now** — unchanged: no due dates, no dunning, no credit notes. `payment_status` is set by hand.
-
 **Money is `Numeric(10, 2)`**, not `Float` — `Price.amount`, `Invoice.total`, `InvoiceLine.amount`/`adjustment_amount`, `InvoiceItem.amount`, `Booking.charge`, `Lesson.fee`/`tutor_payout`, `Tutor.pay_rate` (`adjustment_percent` is `Numeric(5, 2)`; `Lesson.hrs` stays `Float`, being a quantity). So money arithmetic is `Decimal`, while quantities (hours, a form amount) arrive as `float` — mixing them raises `TypeError`, so everything crossing that line goes through `billing.money()`, which converts via `str()` so 1.5 can't arrive as 1.4999…. Pydantic annotations stay `float`, which keeps JSON numeric rather than the strings Pydantic emits for `Decimal` fields.
 
-See the `tms-roadmap` skill for what's deferred: surfacing a stale draft (Lago's `ready_to_be_refreshed`, Square's `PublishInvoice` version check, or three cheap pre-finalize checks — all sketched, none built), blocking a customer from cancelling a session they've already paid for (blocked on auth), proration, anniversary/per-client billing cycles, a structural "what does this subscription actually cover" model beyond the series-FK case, credit notes, payment collection.
+See the `tms-roadmap` skill for what's deferred: a `plans` table (named tiers, bulk raise), prepayment / packages, credits and refunds for finalized sessions, concurrent edits to one draft, credit notes, payment collection.
 
 ## Frontend Patterns
 
@@ -768,7 +809,9 @@ since the client roster is the only list that grows unboundedly with a practice'
   `confirming`, and surface the backend's 409 text rather than a generic failure — a contact with
   bookings or dependents is RESTRICTed, so the conflict is the *expected* answer.
 
-**Invoicing pages** (`Invoices.tsx`, `InvoicePage.tsx`, `Prices.tsx`, `Settings.tsx`):
+**Invoicing pages** (`Invoices.tsx`, `InvoicePage.tsx`, `Prices.tsx`, `Settings.tsx`) — **out of date
+with the backend until the invoice redesign's frontend pass:** they still call `/invoices/generate`
+with a period, use `pending=true`, and offer bill-ahead and virtual occurrences. Described as built:
 - **Two create paths, deliberately different.** `GenerateModal` is the period sweep (a month, optionally
   narrowed to payers) and returns however many invoices it drafted. `CreateModal` is one payer ad-hoc:
   it loads their unbilled sessions and pending charges, **pre-ticks the delivered ones** and leaves

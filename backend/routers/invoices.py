@@ -3,13 +3,13 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
-from billing import draft_invoice_for_payer, generate_invoices, money, retotal, release_line, set_invoice_sources
+from billing import InvoiceExists, calendar_payers, draft_calendar_invoice, money, retotal, set_invoice_lines
 from booking_utils import resolve_ref
 from database import get_db, get_settings
 from models import Invoice, InvoiceLine
 from schemas import (
-    InvoiceCreate, InvoiceGenerate, InvoiceLineAdjustmentInput, InvoicePagedResponse,
-    InvoicePaymentUpdate, InvoiceResponse, InvoiceSourcesUpdate, InvoiceStatusUpdate,
+    InvoiceCreate, CalendarInvoicesCreate, InvoiceLineAdjustmentInput, InvoicePagedResponse,
+    InvoicePaymentUpdate, InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate,
 )
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -97,19 +97,29 @@ def get_invoice(public_id: str, db: Session = Depends(get_db)):
     return invoice
 
 
-@router.post("/generate", response_model=list[InvoiceResponse], status_code=201)
-def generate(
-    body: InvoiceGenerate,
+@router.post("/calendar", response_model=list[InvoiceResponse], status_code=201)
+def draft_calendar_invoices(
+    body: CalendarInvoicesCreate,
     db: Session = Depends(get_db),
     settings=Depends(get_settings),
 ):
-    """Draft invoices for a period, on demand — the same sweep the monthly automation job calls.
-    payer_ids narrows to a specific set; omitted, everyone with outstanding activity in the period.
+    """Draft the calendar invoices for the month around `month`, the same as the monthly job.
+    payer_ids narrows to a specific set; omitted, everyone with something to bill that month.
+    A payer who already has one is skipped. One commit each, so one bad payer doesn't roll back
+    the rest."""
+    payer_ids = body.payer_ids
+    if payer_ids is None:
+        payer_ids = calendar_payers(db, body.month, settings)
 
-    Create only: a payer who already has an invoice for this period is skipped. Wrong line? Delete
-    the draft and generate again — there's no rebuild-in-place.
-    """
-    return generate_invoices(db, body.period_start, body.period_end, settings, body.payer_ids)
+    invoices = []
+    for payer_id in payer_ids:
+        try:
+            invoice = draft_calendar_invoice(db, payer_id, body.month, settings)
+        except InvoiceExists:
+            continue
+        if invoice is not None:
+            invoices.append(invoice)
+    return invoices
 
 
 @router.post("/", response_model=InvoiceResponse, status_code=201)
@@ -118,17 +128,19 @@ def create(
     db: Session = Depends(get_db),
     settings=Depends(get_settings),
 ):
-    """One invoice for one payer — the manual/ad-hoc counterpart to /generate. No period and no
-    explicit ids sweeps everything currently outstanding for them."""
-    booking_ids = None if body.booking_ids is None else _resolve_booking_refs(body.booking_ids, db, settings)
-    invoice = draft_invoice_for_payer(
-        db, body.payer_id, settings, body.period_start, body.period_end, booking_ids, body.item_ids,
-    )
-    if invoice is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Nothing to invoice — either nothing is outstanding, or an invoice already covers an overlapping period",
-        )
+    """An ad-hoc invoice for one payer, holding the bookings and charges the admin picked. No
+    period."""
+    booking_ids = _resolve_booking_refs(body.booking_ids, db, settings)
+    invoice = Invoice(payer_id=body.payer_id)
+    db.add(invoice)
+    try:
+        set_invoice_lines(db, invoice, settings, booking_ids, body.item_ids)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    if not invoice.lines:
+        raise HTTPException(status_code=422, detail="Pick at least one session or charge")
+    db.commit()
+    db.refresh(invoice)
     return invoice
 
 
@@ -176,14 +188,13 @@ def update_payment(public_id: str, body: InvoicePaymentUpdate, db: Session = Dep
 
 # ── lines ────────────────────────────────────────────────────────────────────
 @router.put("/{public_id}/lines", response_model=InvoiceResponse)
-def update_sources(public_id: str, body: InvoiceSourcesUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
-    """Replace the draft's selectable membership in one call — the admin's pick/unpick UI sends the
-    full set it ended up with, not a delta. Existing adjustments on lines that stay selected are
-    preserved; the monthly line is untouched, since it isn't part of this set."""
+def update_lines(public_id: str, body: InvoiceLinesUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """Set the draft's picked lines in one call. The picker sends the full set it ended up with, not
+    a delta. Lines that stay keep their adjustments; the subscription fee isn't part of this set."""
     invoice = _editable_invoice(public_id, db)
     booking_ids = _resolve_booking_refs(body.booking_ids, db, settings)
     try:
-        set_invoice_sources(db, invoice, settings, booking_ids, body.item_ids)
+        set_invoice_lines(db, invoice, settings, booking_ids, body.item_ids)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     db.commit()
@@ -212,14 +223,20 @@ def update_line(public_id: str, line_id: int, body: InvoiceLineAdjustmentInput, 
 
 @router.delete("/{public_id}/lines/{line_id}", response_model=InvoiceResponse)
 def delete_line(public_id: str, line_id: int, db: Session = Depends(get_db)):
-    """Remove a line and release whatever it claimed, so the source is billable again on the next
-    sweep."""
+    """Remove a line. Whatever it billed is billable again."""
     invoice = _editable_invoice(public_id, db)
     line = next((l for l in invoice.lines if l.id == line_id), None)
     if line is None:
         raise HTTPException(status_code=404, detail="Line not found on this invoice")
+    # On a subscription invoice only charges come off; the fee and sessions are fixed.
+    if invoice.subscription_enrollment_id is not None and line.invoice_item_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Only charges can be removed from a subscription invoice. Add a credit instead.",
+        )
 
-    release_line(db, invoice, line)
+    invoice.lines.remove(line)
+    retotal(db, invoice)
     db.commit()
     db.refresh(invoice)
     return invoice

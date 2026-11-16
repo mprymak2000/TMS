@@ -3,11 +3,14 @@ import os
 import procrastinate
 from sqlalchemy import and_
 from sqlalchemy.orm import joinedload
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 from database import SessionLocal
 from models import Booking, BookingSeries, Contact, Enrollment, Lesson, Settings
-from billing import draft_invoice_for_payer, money, payers_with_activity
+from billing import (
+    InvoiceExists, calendar_payers, draft_calendar_invoice, draft_subscription_invoice,
+    due_subscription_cycles, money,
+)
 from booking_utils import _ensure_occurrence, active_series_filter, indefinite_series_filter, is_series_active, series_step
 
 # Strip SQLAlchemy dialect prefix (+psycopg2) — psycopg3 expects plain postgresql://
@@ -143,7 +146,7 @@ def draft_lessons(timestamp: int):
             db.query(Booking)
             .join(Enrollment, and_(
                 Enrollment.contact_id == Booking.attendee_id,
-                Enrollment.ended_on.is_(None),
+                Enrollment.ended_at.is_(None),
             ))
             # The join filters but doesn't populate, so preload what the loop walks — otherwise it's
             # three lazy queries per booking.
@@ -163,7 +166,7 @@ def draft_lessons(timestamp: int):
         for booking in bookings:
             hrs = (booking.end - booking.start).total_seconds() / 3600
             enrollment = booking.attendee.current_enrollment
-            # Hourly only — invoicing bills clients, so skip rather than record hrs x a monthly plan.
+            # Hourly only — invoicing bills clients, so skip rather than record hrs x a subscription.
             if enrollment.rate is None or enrollment.rate.unit != "per_hour":
                 continue
             tutor = booking.tutor
@@ -187,67 +190,84 @@ def draft_lessons(timestamp: int):
         db.close()
 
 
+def _automation_settings(db, job: str):
+    """Settings, or None if billing automation is off (logged)."""
+    settings = db.query(Settings).filter(Settings.id == 1).first()
+    if settings is None:
+        logging.error(f"{job}: Settings row not found")
+        return None
+    if not settings.billing_automation_enabled:
+        logging.info(f"{job}: billing automation disabled, skipping")
+        return None
+    return settings
+
+
+# Invoice jobs fan out one job per payer or stint, same as extend_all_series: one failure doesn't
+# block everyone after it, and each retries on its own. Drafts only; finalizing stays a human action.
+
 @app.periodic(cron="0 3 1 * *")
 @app.task
-def draft_invoices(timestamp: int):
-    """3am on the 1st: fan out one drafting job per payer with activity last month.
-
-    Fanned out rather than looped inline for the same reason as extend_all_series: one payer whose
-    invoice fails shouldn't block everyone after them, and Procrastinate retries each independently.
-    A payer not invoiced is money not collected, so that isolation matters more here than anywhere.
-
-    Drafts only — nothing is sent, and finalizing stays a human action.
-    """
+def draft_all_calendar_invoices(timestamp: int):
+    """3am on the 1st: one job per payer with something to bill last month."""
     db = SessionLocal()
     try:
-        settings = db.query(Settings).filter(Settings.id == 1).first()
+        settings = _automation_settings(db, "draft_all_calendar_invoices")
         if settings is None:
-            logging.error("draft_invoices: Settings row not found")
             return
-        if not settings.billing_automation_enabled:
-            logging.info("draft_invoices: billing automation disabled, skipping")
-            return
-        # First of this month back to first of last, in business time.
-        period_end = datetime.now(ZoneInfo(settings.business_timezone)).date().replace(day=1)
-        period_start = (period_end - timedelta(days=1)).replace(day=1)
-
-        payer_ids = payers_with_activity(db, period_start, period_end, settings)
+        last_month = datetime.now(UTC) - timedelta(days=1)
+        payer_ids = calendar_payers(db, last_month, settings)
         for payer_id in payer_ids:
-            # Dates as ISO strings — job kwargs have to be JSON-serializable.
-            draft_invoice_for_one.defer(
-                payer_id=payer_id,
-                period_start=period_start.isoformat(),
-                period_end=period_end.isoformat(),
-            )
-        logging.info(f"draft_invoices: deferred {len(payer_ids)} payer(s) for {period_start}")
-    except Exception:
-        logging.exception("draft_invoices failed")
-        raise
+            # ISO string: job kwargs have to be JSON.
+            draft_one_calendar_invoice.defer(payer_id=payer_id, at=last_month.isoformat())
+        logging.info(f"draft_all_calendar_invoices: deferred {len(payer_ids)} payer(s)")
     finally:
         db.close()
 
 
 @app.task
-def draft_invoice_for_one(payer_id: int, period_start: str, period_end: str):
-    """One payer's draft. Safe to retry: the overlap guard makes it a no-op once theirs exists."""
+def draft_one_calendar_invoice(payer_id: int, at: str):
+    """One payer's calendar invoice. Safe to rerun: one that already exists is skipped."""
     db = SessionLocal()
     try:
         settings = db.query(Settings).filter(Settings.id == 1).first()
-        if settings is None:
-            raise RuntimeError("Settings row not found")
-
-        invoice = draft_invoice_for_payer(
-            db, payer_id, settings, date.fromisoformat(period_start), date.fromisoformat(period_end),
-        )
-        # None means nothing outstanding, or they already have an invoice covering this period.
-        # Both are expected, so return cleanly rather than trigger a retry that can't succeed.
+        invoice = draft_calendar_invoice(db, payer_id, datetime.fromisoformat(at), settings)
         if invoice is None:
-            logging.info(f"draft_invoice_for_one: nothing to draft for payer {payer_id}")
+            logging.info(f"draft_one_calendar_invoice: nothing to bill for payer {payer_id}")
+        else:
+            logging.info(f"draft_one_calendar_invoice: drafted {invoice.public_id} for payer {payer_id}")
+    except InvoiceExists:
+        logging.info(f"draft_one_calendar_invoice: payer {payer_id} already has one")
+    finally:
+        db.close()
+
+
+@app.periodic(cron="0 3 * * *")
+@app.task
+def draft_all_subscription_invoices(timestamp: int):
+    """3am daily: one job per subscription whose last full cycle has no invoice yet."""
+    db = SessionLocal()
+    try:
+        settings = _automation_settings(db, "draft_all_subscription_invoices")
+        if settings is None:
             return
-        logging.info(f"draft_invoice_for_one: drafted {invoice.public_id} for payer {payer_id}")
-    except Exception:
-        logging.exception(f"draft_invoice_for_one: failed for payer {payer_id}")
-        db.rollback()
-        raise
+        due = due_subscription_cycles(db, settings)
+        for stint_id, start in due:
+            draft_one_subscription_invoice.defer(stint_id=stint_id, at=start.isoformat())
+        logging.info(f"draft_all_subscription_invoices: deferred {len(due)} cycle(s)")
+    finally:
+        db.close()
+
+
+@app.task
+def draft_one_subscription_invoice(stint_id: int, at: str):
+    """One subscription cycle's invoice. Safe to rerun: one that already exists is skipped."""
+    db = SessionLocal()
+    try:
+        settings = db.query(Settings).filter(Settings.id == 1).first()
+        stint = db.get(Enrollment, stint_id)
+        invoice = draft_subscription_invoice(db, stint, datetime.fromisoformat(at), settings)
+        logging.info(f"draft_one_subscription_invoice: drafted {invoice.public_id} for stint {stint_id}")
+    except InvoiceExists:
+        logging.info(f"draft_one_subscription_invoice: stint {stint_id} already has one")
     finally:
         db.close()

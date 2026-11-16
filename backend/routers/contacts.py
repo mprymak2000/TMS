@@ -77,7 +77,7 @@ def get_contacts(
     if enrolled:
         query = query.filter(Contact.enrollments.any())
     if currently_enrolled:
-        query = query.filter(Contact.enrollments.any(Enrollment.ended_on.is_(None)))
+        query = query.filter(Contact.enrollments.any(Enrollment.ended_at.is_(None)))
     if manages:
         query = query.filter(
             db.query(ContactManager).filter(ContactManager.manager_id == Contact.id).exists()
@@ -207,7 +207,7 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)):
 def _open_enrollment(db: Session, contact_id: int) -> Enrollment | None:
     return (
         db.query(Enrollment)
-        .filter(Enrollment.contact_id == contact_id, Enrollment.ended_on.is_(None))
+        .filter(Enrollment.contact_id == contact_id, Enrollment.ended_at.is_(None))
         .first()
     )
 
@@ -219,9 +219,7 @@ def _upsert_enrollment(db: Session, contact_id: int, enrollment_in: EnrollmentIn
     were generated. The draft shows the old rate until it's regenerated.
     """
     # An amount+unit resolves to a shared Price row; many clients on the same terms share one.
-    rate_id = None
-    if enrollment_in.rate is not None:
-        rate_id = resolve_price(db, enrollment_in.rate, enrollment_in.rate_unit).id
+    rate_id = resolve_price(db, enrollment_in.rate, enrollment_in.rate_unit).id
     fields = enrollment_in.model_dump(exclude={"rate", "rate_unit"}) | {"rate_id": rate_id}
 
     db_enrollment = _open_enrollment(db, contact_id)
@@ -243,7 +241,7 @@ def get_enrollments(contact_id: int, db: Session = Depends(get_db)):
     return (
         db.query(Enrollment)
         .filter(Enrollment.contact_id == contact_id)
-        .order_by(Enrollment.started_on.desc())
+        .order_by(Enrollment.started_at.desc())
         .all()
     )
 
@@ -255,7 +253,7 @@ def upsert_enrollment(
     """One call for enrolling, re-enrolling and editing — they're the same operation against the open
     stint. 201 when there wasn't one, 200 when there was.
 
-    Closing a stint is this same PUT with `ended_on` set; the next one then creates a new row.
+    Closing a stint is this same PUT with `ended_at` set; the next one then creates a new row.
     """
     if not db.query(Contact).filter(Contact.id == contact_id).first():
         raise HTTPException(status_code=404, detail="Contact not found")
@@ -270,7 +268,7 @@ def upsert_enrollment(
 @router.delete("/{contact_id:int}/enrollment", response_model=EnrollmentResponse)
 def delete_enrollment(contact_id: int, db: Session = Depends(get_db)):
     """Removes the open stint. For mistakes only, a quick delete which undoes the enrollment. 
-    Someone who stopped coming gets an `ended_on` instead, which keeps the row and its terms.
+    Someone who stopped coming gets an `ended_at` instead, which keeps the row and its terms.
 
     The contact stays. With no enrollment their pricing just falls back to the link's. Only lessons
     block this, since nothing else points at an enrollment."""

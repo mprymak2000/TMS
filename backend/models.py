@@ -39,13 +39,13 @@ class Contact(Base):
     enrollments = relationship(
         "Enrollment", back_populates="contact", passive_deletes=True,
         foreign_keys="Enrollment.contact_id",
-        order_by="Enrollment.started_on.desc()",
+        order_by="Enrollment.started_at.desc()",
     )
 
     @property
     def current_enrollment(self):
         """The open stint, if they're a client right now. At most one — see the partial index."""
-        return next((e for e in self.enrollments if e.ended_on is None), None)
+        return next((e for e in self.enrollments if e.ended_at is None), None)
 
 
 class ContactManager(Base):
@@ -111,19 +111,24 @@ class Enrollment(Base):
     __table_args__ = (
         # One open stint per contact. Partial, so closed ones pile up freely.
         Index("uq_enrollment_open_per_contact", "contact_id", unique=True,
-              sqlite_where=text("ended_on IS NULL"), postgresql_where=text("ended_on IS NULL")),
-        CheckConstraint("ended_on IS NULL OR ended_on >= started_on", name="chk_enrollment_dates_order"),
+              sqlite_where=text("ended_at IS NULL"), postgresql_where=text("ended_at IS NULL")),
+        CheckConstraint("ended_at IS NULL OR ended_at >= started_at", name="chk_enrollment_dates_order"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
     contact_id = Column(Integer, ForeignKey("contacts.id", ondelete="CASCADE"), nullable=False, index=True)
-    started_on = Column(Date, nullable=False)
+    # UTC, like bookings, so coverage is a plain comparison against Booking.start.
+    started_at = Column(DateTime(timezone=True), nullable=False)
     # Null means current. Replaces an is_active flag — the date derives the boolean, and two fields
     # for one fact drift apart.
-    ended_on = Column(Date, nullable=True)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
 
-    # Null = enrolled, no terms agreed yet; bookings fall back to the link's price meanwhile.
-    rate_id = Column(Integer, ForeignKey("prices.id"), nullable=True, index=True)
+    # The arranged rate. Required: no rate, no enrollment.
+    rate_id = Column(Integer, ForeignKey("prices.id"), nullable=False, index=True)
+    # Subscriptions only. Minutes the fee covers each month, and the per_hour price for time past that.
+    # Required when the rate is per_month; checked on write, since the unit lives on the price row.
+    included_minutes = Column(Integer, nullable=True)
+    overage_rate_id = Column(Integer, ForeignKey("prices.id"), nullable=True)
     # Who gets the invoice; null means they pay for themselves. Not contact_managers, which grants
     # permission to book — a grandparent can pay while a parent books, and two parents on one child
     # leave that table with no way to pick. Per stint, so it can change year to year.
@@ -133,14 +138,15 @@ class Enrollment(Base):
     grade = Column(Integer, nullable=True)
     birthday = Column(Date, nullable=True)
 
-    rate = relationship("Price")
+    rate = relationship("Price", foreign_keys=[rate_id])
+    overage_rate = relationship("Price", foreign_keys=[overage_rate_id])
     contact = relationship("Contact", foreign_keys=[contact_id], back_populates="enrollments")
     payer = relationship("Contact", foreign_keys=[payer_id])
     lessons = relationship("Lesson", back_populates="enrollment")
 
     @property
     def is_active(self) -> bool:
-        return self.ended_on is None
+        return self.ended_at is None
 
 
 class Tutor(Base):
@@ -458,13 +464,9 @@ class BookingSeries(Base):
     reschedule_notice_minutes = Column(Integer, nullable=True)
     series_cancel_mode = Column(String, nullable=False, server_default="auto")
     series_reschedule_mode = Column(String, nullable=False, server_default="auto")
-    # Frozen at creation: price off the link, rate off the attendee's enrollment. Occurrences copy
-    # these off the series, never off the link.
+    # The series' individual bookings' price frozen at creation from the series booking link. Bookings of occurrence copy it from here.
+    # Frozen on every booking to store/show base price, but when an attendee is enrolled, the arranged rate is utilized in lieu of this.
     price_id = Column(Integer, ForeignKey("prices.id"), nullable=True)
-    rate_id = Column(Integer, ForeignKey("prices.id"), nullable=True)
-    # Which enrollment's monthly plan already pays for these, if any. Null by default so a second
-    # series bills — over-billing gets reported, under-billing is silent.
-    covered_by_enrollment_id = Column(Integer, ForeignKey("enrollments.id", ondelete="SET NULL"), nullable=True)
     # byday: omitted, derivable from dtstart.weekday() until multi-day-per-series is supported.
     # Real support needs an array column, not a scalar, so a placeholder now would just be replaced.
     # wkst: omitted, only defines week boundaries when grouping multi-day recurrence — moot without byday.
@@ -482,14 +484,12 @@ class BookingSeries(Base):
 
     tutor = relationship("Tutor", back_populates="series")
     price = relationship("Price", foreign_keys=[price_id])
-    rate = relationship("Price", foreign_keys=[rate_id])
     booking_link = relationship("BookingLink")
     booking_type = relationship("BookingType")
     payer = relationship("Contact", foreign_keys=[payer_id])
     attendee = relationship("Contact", foreign_keys=[attendee_id])
     bookings = relationship("Booking", back_populates="series")
     request = relationship("BookingRequest", back_populates="series", uselist=False)
-    covered_by_enrollment = relationship("Enrollment")
     # backref: rescheduled_from_series (uselist=False) — the predecessor series that got
     # rescheduled into this one, if any. Not a stored column, resolved on access.
     rescheduled_to_series = relationship(
@@ -551,14 +551,11 @@ class Booking(Base):
     google_event_id = Column(String, nullable=False) #derived after google creates the event, not passed in
     status = Column(String, nullable=False, default="confirmed")
     is_no_show = Column(Boolean, nullable=False, default=False)
-    # Beats both pointers below. Null bills normally; 0 is a deliberate freebie, hence no default.
+    # Ultimate price override (including price_id below). Null bills normally (no price override); 0 is a deliberate freebie. No default.
     charge = Column(Numeric(10, 2), nullable=True)
-    # Frozen at creation, off the series for an occurrence. Resolution is charge ?? rate ?? price.
+    # The booking's price frozen at creation from the booking link. 
+    # Frozen on every booking to store/show base price, but when an attendee is enrolled, the arranged rate is utilized in lieu of this.
     price_id = Column(Integer, ForeignKey("prices.id"), nullable=True)
-    rate_id = Column(Integer, ForeignKey("prices.id"), nullable=True)
-    # Null means unbilled. Set once, when line generation includes this booking, same claim pattern
-    # InvoiceItem already uses. Never cleared automatically, including on void.
-    invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True, index=True)
     # Frozen at creation — off the series for an occurrence, off the link otherwise. Never propagated after.
     cancel_mode = Column(String, nullable=False, server_default="auto")
     cancel_notice_minutes = Column(Integer, nullable=True)
@@ -581,13 +578,24 @@ class Booking(Base):
 
     tutor = relationship("Tutor", back_populates="bookings")
     price = relationship("Price", foreign_keys=[price_id])
-    rate = relationship("Price", foreign_keys=[rate_id])
     booking_link = relationship("BookingLink")
     booking_type = relationship("BookingType")
     series = relationship("BookingSeries", back_populates="bookings")
-    invoice = relationship("Invoice")
+    # The line billing this booking, if any. Stored on the line (InvoiceLine.booking_id).
+    invoice_line = relationship("InvoiceLine", back_populates="booking", uselist=False)
     payer = relationship("Contact", foreign_keys=[payer_id])
     attendee = relationship("Contact", foreign_keys=[attendee_id])
+    # The attendee's stint covering this session's start, if any. Not stored; looked up on read.
+    covering_stint = relationship(
+        "Enrollment",  # get an enrollment
+        primaryjoin="and_("
+                    "Enrollment.contact_id == Booking.attendee_id, "  # belonging to this booking's attendee
+                    "Enrollment.started_at <= Booking.start, "        # that started by the session
+                    "or_(Enrollment.ended_at.is_(None), Enrollment.ended_at > Booking.start))",  # and hadn't ended
+        foreign_keys="Enrollment.contact_id",  # look up by contact_id (no FK between these tables)
+        viewonly=True,   # read only
+        uselist=False,   # one stint or None
+    )
     lesson = relationship("Lesson", back_populates="booking", uselist=False)
     request = relationship("BookingRequest", back_populates="booking", uselist=False)
     # backref: rescheduled_from_booking (uselist=False) — the predecessor booking that got
@@ -612,6 +620,10 @@ class Booking(Base):
         return self.rescheduled_to_booking.public_id if self.rescheduled_to_booking else None
 
     @property
+    def invoice(self):
+        return self.invoice_line.invoice if self.invoice_line else None
+
+    @property
     def rescheduled_from_public_id(self) -> str | None:
         return self.rescheduled_from_booking.public_id if self.rescheduled_from_booking else None
 
@@ -633,10 +645,14 @@ class Invoice(Base):
     """
     __tablename__ = "invoices"
     __table_args__ = (
-        # Generation is re-runnable, so a payer can only have one invoice per period. NULLs are
-        # never equal to each other in SQL, so this already lets any number of ad-hoc invoices
-        # (period_start NULL) coexist per payer for free — no partial index needed.
-        UniqueConstraint("payer_id", "period_start", name="uq_invoice_payer_period"),
+        # One subscription invoice per stint per cycle, and one calendar invoice per payer per month.
+        # Voided ones don't count, so a period can be reissued. Ad-hoc invoices have no period, and
+        # NULLs never match, so any number of them can coexist.
+        Index("uq_invoice_subscription_period", "subscription_enrollment_id", "period_start", unique=True,
+              sqlite_where=text("status != 'void'"), postgresql_where=text("status != 'void'")),
+        Index("uq_invoice_calendar_period", "payer_id", "period_start", unique=True,
+              sqlite_where=text("subscription_enrollment_id IS NULL AND status != 'void'"),
+              postgresql_where=text("subscription_enrollment_id IS NULL AND status != 'void'")),
         CheckConstraint(f"status IN {_INVOICE_STATUSES_SQL}", name="chk_invoice_status"),
         CheckConstraint(f"payment_status IN {_PAYMENT_STATUSES_SQL}", name="chk_invoice_payment_status"),
         # Both set or both null — an ad-hoc invoice has no period at all, never half of one.
@@ -651,9 +667,11 @@ class Invoice(Base):
     id = Column(Integer, primary_key=True, index=True)
     public_id = Column(String, unique=True, nullable=False, default=lambda: str(uuid4()))
     payer_id = Column(Integer, ForeignKey("contacts.id"), nullable=False, index=True)
-    # Half-open [start, end); null means ad-hoc, not tied to any period.
-    period_start = Column(Date, nullable=True)
-    period_end = Column(Date, nullable=True)
+    # The subscription enrollment stint this invoice bills. Null on non-subscription (calendar and ad-hoc) invoices.
+    subscription_enrollment_id = Column(Integer, ForeignKey("enrollments.id"), nullable=True, index=True)
+    # UTC, half-open [start, end). Null means ad hoc, no period.
+    period_start = Column(DateTime(timezone=True), nullable=True)
+    period_end = Column(DateTime(timezone=True), nullable=True)
     status = Column(String, nullable=False, default="draft")
     payment_status = Column(String, nullable=False, default="unpaid")
     # Null while draft. Allocated once, at the draft -> finalized transition, so deleting a draft
@@ -674,13 +692,14 @@ class Invoice(Base):
 
 
 class InvoiceLine(Base):
-    """One charge on an invoice. Generated once and frozen — nothing ever re-derives a line from its
-    source after creation.
+    """One charge on an invoice: a snapshot of its source, taken when the line was made.
 
-    `description` and `amount` are the frozen, as-computed values. They're never overwritten. A correction
-    is always layered on top: `adjustment_amount` (flat) or `adjustment_percent` (0-100), mutually exclusive, both nullable,
-    both default unset. The total charge is 'amount' with the adjustment applied on top, so client can display 
-    the calculation and show before and after
+    `description`, `amount` and the booking times are the snapshot. Only a refresh replaces them, and
+    only when the source changed. A correction goes in `adjustment_amount` (flat) or
+    `adjustment_percent` (0-100), never both; `amount` itself is never edited.
+
+    Points at exactly one source: a booking, an invoice item, or an enrollment (the monthly fee).
+    A booking or item is billed iff a line points at it.
     """
     __tablename__ = "invoice_lines"
     __table_args__ = (
@@ -688,25 +707,34 @@ class InvoiceLine(Base):
             "adjustment_amount IS NULL OR adjustment_percent IS NULL",
             name="chk_invoice_line_adjustment_exclusive",
         ),
+        # Each booking and each item is billed by at most one line.
+        Index("uq_invoice_line_booking", "booking_id", unique=True,
+              sqlite_where=text("booking_id IS NOT NULL"), postgresql_where=text("booking_id IS NOT NULL")),
+        Index("uq_invoice_line_item", "invoice_item_id", unique=True,
+              sqlite_where=text("invoice_item_id IS NOT NULL"), postgresql_where=text("invoice_item_id IS NOT NULL")),
     )
 
     id = Column(Integer, primary_key=True, index=True)
     invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True)
-    # Recurring lines point at the enrollment, one-offs at the booking, swept charges at the item.
-    # Exactly one set — purely provenance, never read by the generator itself (which already has the
-    # source object in hand while building the line).
-    enrollment_id = Column(Integer, ForeignKey("enrollments.id", ondelete="SET NULL"), nullable=True)
+    # The source. A monthly fee line points at its enrollment instead.
     booking_id = Column(Integer, ForeignKey("bookings.id", ondelete="SET NULL"), nullable=True)
     invoice_item_id = Column(Integer, ForeignKey("invoice_items.id", ondelete="SET NULL"), nullable=True)
+    enrollment_id = Column(Integer, ForeignKey("enrollments.id", ondelete="SET NULL"), nullable=True)
     description = Column(String, nullable=False)
     amount = Column(Numeric(10, 2), nullable=False)
+    # The booking's start and end when the line was made.
+    booking_start = Column(DateTime(timezone=True), nullable=True)
+    booking_end = Column(DateTime(timezone=True), nullable=True)
     adjustment_amount = Column(Numeric(10, 2), nullable=True)
     adjustment_percent = Column(Numeric(5, 2), nullable=True)
 
     invoice = relationship("Invoice", back_populates="lines")
-    # Read-only, so the response can expose the booking's ref. The picker sends refs back (a virtual
-    # occurrence has no int id to send), and a line only knows its internal booking_id otherwise.
-    booking = relationship("Booking")
+    booking = relationship("Booking", back_populates="invoice_line")
+    item = relationship("InvoiceItem", back_populates="invoice_line")
+
+    @property
+    def booking_public_id(self) -> str | None:
+        return self.booking.public_id if self.booking else None
 
 
 class InvoiceItem(Base):
@@ -715,23 +743,37 @@ class InvoiceItem(Base):
     No booking_id: a charge about a specific booking is booking.charge instead, read live by the
     same period-scoped query that generates every other booking line — it lands in the right period
     for free, no date logic needed here. This table is only for charges with nothing to hang off —
-    materials, a goodwill credit — so *when* one is recorded never matters, only that it eventually
-    gets swept.
+    materials, a goodwill credit. One with an attendee is routed like a session dated at `created`:
+    onto their subscription invoice if they were on one then, else the calendar invoice.
 
-    Like a hotel tab: charges accrue as they happen, the bill is printed at checkout. invoice_id is
-    null while pending; set once an invoice sweeps it, which is also what stops it being deleted.
+    Like a hotel tab: charges accrue as they happen, the bill is printed at checkout. Pending while
+    no line points at it; once one does, it can't be deleted.
     """
     __tablename__ = "invoice_items"
 
     id = Column(Integer, primary_key=True, index=True)
     payer_id = Column(Integer, ForeignKey("contacts.id"), nullable=False, index=True)
+    # Who it's for. Null means a payer-level fee, not about any one attendee.
+    attendee_id = Column(Integer, ForeignKey("contacts.id"), nullable=True, index=True)
     description = Column(String, nullable=False)
     amount = Column(Numeric(10, 2), nullable=False)   # negative for a credit
-    invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True, index=True)
     created = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
-    payer = relationship("Contact")
-    invoice = relationship("Invoice")
+    payer = relationship("Contact", foreign_keys=[payer_id])
+    attendee = relationship("Contact", foreign_keys=[attendee_id])
+    # The attendee's stint when this was recorded, if any. Not stored; looked up on read.
+    covering_stint = relationship(
+        "Enrollment",  # get an enrollment
+        primaryjoin="and_("
+                    "Enrollment.contact_id == InvoiceItem.attendee_id, "  # belonging to this item's attendee
+                    "Enrollment.started_at <= InvoiceItem.created, "      # that started by the time it was recorded
+                    "or_(Enrollment.ended_at.is_(None), Enrollment.ended_at > InvoiceItem.created))",  # and hadn't ended
+        foreign_keys="Enrollment.contact_id",  # look up by contact_id (no FK between these tables)
+        viewonly=True,   # read only
+        uselist=False,   # one stint or None
+    )
+    # The line billing this item, if any. Stored on the line (InvoiceLine.invoice_item_id).
+    invoice_line = relationship("InvoiceLine", back_populates="item", uselist=False)
 
 
 class Settings(Base):

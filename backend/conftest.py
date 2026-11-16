@@ -59,7 +59,7 @@ def setup(client):
     enrollment = client.put(f"/contacts/{contact['id']}/enrollment", json={
         "rate": 50,
         "rate_unit": "per_hour",   # what Lesson's fee math assumes
-        "started_on": "2026-01-01",
+        "started_at": "2026-01-01T05:00:00Z",
     }).json()
     tutor = client.post("/tutors/", json={
         "first_name": "Tutor",

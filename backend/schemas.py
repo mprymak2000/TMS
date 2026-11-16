@@ -76,23 +76,20 @@ class ContactCreate(_Input):
 class EnrollmentInput(_Input):
     """One schema for create and update — the URL carries the contact, and PUT upserts, so there's
     no case where the two differ."""
-    started_on: date
+    started_at: datetime
     # Set it to close the stint. The next PUT then opens a new one, which is what re-enrolling is.
-    ended_on: date | None = None
-    # Both optional: enrolled with no terms agreed is a real state. A unit with no rate is the
-    # half-set case (plan chosen, not yet priced); a rate with no unit says nothing.
-    rate_unit: Literal["per_session", "per_hour", "per_month"] | None = None
-    rate: float | None = Field(default=None, ge=0)
+    ended_at: datetime | None = None
+    # Required: no rate, no enrollment.
+    rate_unit: Literal["per_session", "per_hour", "per_month"]
+    rate: float = Field(ge=0)
     payer_id: int | None = None
     grade: int | None = None
     birthday: date | None = None
 
     @model_validator(mode="after")
     def validate_terms(self):
-        if self.rate is not None and self.rate_unit is None:
-            raise ValueError("rate_unit is required when a rate is set")
-        if self.ended_on is not None and self.ended_on < self.started_on:
-            raise ValueError("ended_on cannot be before started_on")
+        if self.ended_at is not None and self.ended_at < self.started_at:
+            raise ValueError("ended_at cannot be before started_at")
         return self
 
 
@@ -139,24 +136,15 @@ class EnrollmentResponse(BaseModel):
 
     id: int
     contact_id: int
-    started_on: date
-    ended_on: date | None = None   # null = the open stint
-    # Flattened off the Price row so the wire format stays amount+unit.
-    rate_id: int | None = None
-    rate_row: PriceResponse | None = Field(default=None, validation_alias="rate", exclude=True)
+    started_at: datetime
+    ended_at: datetime | None = None
+    rate: PriceResponse
+    # Subscriptions only.
+    included_minutes: int | None = None
+    overage_rate: PriceResponse | None = None
     payer_id: int | None = None
     grade: int | None = None
     birthday: date | None = None
-
-    @computed_field
-    @property
-    def rate(self) -> float | None:
-        return self.rate_row.amount if self.rate_row else None
-
-    @computed_field
-    @property
-    def rate_unit(self) -> str | None:
-        return self.rate_row.unit if self.rate_row else None
 
 
 class ContactListResponse(ContactResponse):
@@ -747,7 +735,6 @@ class BookingSeriesResponse(BaseModel):
     reschedule_notice_minutes: int | None = None
     series_cancel_mode: str
     series_reschedule_mode: str
-    covered_by_enrollment_id: int | None = None
     # Series modes carry no notice window, so the mode IS the verdict — aliased rather than computed,
     # so the frontend reads the same field name on a series as on a booking.
     cancel_action: str = Field(validation_alias="series_cancel_mode")
@@ -853,8 +840,6 @@ class BookingSeriesUpdate(_Input):
     reschedule_notice_minutes: int | None = None
     series_cancel_mode: str
     series_reschedule_mode: str
-    # Set when the client's monthly plan already pays for these sessions.
-    covered_by_enrollment_id: int | None = None
 
     @model_validator(mode="after")
     def validate_policy(self):
@@ -949,42 +934,19 @@ class BookingSeriesOccurrencesResponse(BaseModel):
     items: list[BookingResponse]
     next_cursor: str | None
 
-class InvoiceGenerate(_Input):
-    """Half-open [start, end), so consecutive months can't double-count a booking on the boundary.
-    Runs for every payer with outstanding activity in the period, unless payer_ids narrows it to a
-    specific set."""
-    period_start: date
-    period_end: date
+class CalendarInvoicesCreate(_Input):
+    """Draft the calendar invoices for one month. Every payer with something to bill, unless
+    payer_ids narrows it."""
+    # Any moment in the month; the month is worked out in business time. Mid-month is safest.
+    month: datetime
     payer_ids: list[int] | None = None
-
-    @model_validator(mode="after")
-    def validate_period(self):
-        if self.period_end <= self.period_start:
-            raise ValueError("period_end must be after period_start")
-        return self
 
 
 class InvoiceCreate(_Input):
-    """Draft one invoice for one payer. With no period and no explicit ids, sweeps everything
-    currently outstanding for them, whenever it's from. A period, if given, scopes which bookings
-    are eligible; booking_ids/item_ids narrow further within it, never escape it.
-
-    booking_ids are refs (public_id, or the composite form for a not-yet-materialized series
-    occurrence) — resolve_ref materializes one if needed, which is how billing ahead of a session
-    that only exists virtually actually works."""
+    """An ad-hoc invoice for one payer: the bookings (refs) and charges the admin picked."""
     payer_id: int
-    period_start: date | None = None
-    period_end: date | None = None
-    booking_ids: list[str] | None = None
-    item_ids: list[int] | None = None
-
-    @model_validator(mode="after")
-    def validate_period(self):
-        if (self.period_start is None) != (self.period_end is None):
-            raise ValueError("period_start and period_end must be set together")
-        if self.period_start is not None and self.period_end <= self.period_start:
-            raise ValueError("period_end must be after period_start")
-        return self
+    booking_ids: list[str] = []
+    item_ids: list[int] = []
 
 
 class InvoiceStatusUpdate(_Input):
@@ -1039,8 +1001,11 @@ class InvoiceResponse(BaseModel):
     id: str = Field(validation_alias="public_id")
     payer_id: int
     payer_name: str
-    period_start: date | None = None
-    period_end: date | None = None
+    # Set on subscription invoices only.
+    subscription_enrollment_id: int | None = None
+    # UTC, half-open [start, end). Null on ad-hoc invoices.
+    period_start: datetime | None = None
+    period_end: datetime | None = None
     status: str
     payment_status: str
     number: str | None = None
@@ -1084,13 +1049,9 @@ class InvoiceCandidatesResponse(BaseModel):
     items: list[InvoiceCandidate]
 
 
-class InvoiceSourcesUpdate(_Input):
-    """The complete desired set of claimed bookings/items on a draft, not a delta — matches the
-    full-replacement PUT convention used elsewhere. The monthly line isn't included here; it isn't
-    selectable.
-
-    booking_ids are refs, same as InvoiceCreate — ticking a virtual occurrence in the picker
-    materializes it via resolve_ref before it's claimed."""
+class InvoiceLinesUpdate(_Input):
+    """The complete set of picked bookings (refs) and charges on a draft, not a delta. The
+    subscription fee isn't part of it."""
     booking_ids: list[str]
     item_ids: list[int]
 
@@ -1100,6 +1061,8 @@ class InvoiceItemInput(_Input):
     payer is drawn up. A charge tied to a booking is booking.charge instead; see InvoiceItem's
     docstring in models.py."""
     payer_id: int
+    # Who it's for. Omit for a payer-level fee.
+    attendee_id: int | None = None
     description: str
     # Negative for a credit, so no ge=0 here.
     amount: float
@@ -1110,7 +1073,7 @@ class InvoiceItemResponse(BaseModel):
 
     id: int
     payer_id: int
+    attendee_id: int | None = None
     description: str
     amount: float
-    invoice_id: int | None = None   # null while pending
     created: datetime

@@ -13,8 +13,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, tuple_
 
-from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, copy_pricing, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
-from billing import booking_amount, move_claim, release_draft_claims, series_occurrence_amount
+from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
+from billing import billable, booking_amount
 from database import get_db, get_settings
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from gcal import SCOPES, get_calendar_service
@@ -202,12 +202,8 @@ def get_bookings(
     # scope Bookings and BookingSeries by tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, using cursor as a start point
     scoped_materialized_query = apply_scope_filters(materialized_query, Booking, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, payer_ids=payer_ids)
     scoped_series_query = apply_scope_filters(series_query, BookingSeries, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, payer_ids=payer_ids)
-    # Unclaimed and chargeable
     if unbilled:
-        scoped_materialized_query = scoped_materialized_query.filter(
-            Booking.invoice_id.is_(None),
-            or_(Booking.status == "confirmed", Booking.charge.isnot(None)),
-        )
+        scoped_materialized_query = scoped_materialized_query.filter(billable())
     # seek direction must flip with `order` - "next page" means "after" ascending, "before" descending
     if decoded_cursor is not None:
         cursor_start, cursor_public_id = decoded_cursor
@@ -254,21 +250,8 @@ def get_bookings(
     scoped_virtual_bookings = raw_virtual_bookings
 
     if unbilled:
-        # A virtual occurrence has no row yet — nothing has claimed it, so every one is eligible by
-        # construction. It's still priced and filtered the same way: not-yet-materialized is exactly
-        # the bill-ahead case, and resolve_ref materializes it the moment it's actually selected.
-        # Same post-cap-filter shape as materialized above — virtual_hit_limit was captured before
-        # this runs, for the same reason.
-        series_by_public_id = {s.public_id: s for s in scoped_series}
-        priced_virtuals = []
-        for resp in raw_virtual_bookings:
-            series = series_by_public_id.get(resp.series_id)
-            amount = series_occurrence_amount(series, resp.start, resp.end) if series else None
-            if amount is None:
-                continue
-            resp.would_bill = float(amount)
-            priced_virtuals.append(resp)
-        scoped_virtual_bookings = priced_virtuals
+        # Billing is past-only, and a virtual occurrence is always in the future.
+        scoped_virtual_bookings = []
 
     # merge into a sorted list, take first page_size's worth, encode a cursor as a bookmark and discard the tail
     # (the merge generates up to page_size's worth of materialized bookings and virtual occurrences generate up to 
@@ -500,8 +483,6 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
     # Guests only. A claimed contact leaves this null so reminders read contact.phone live, and
     # registering nulls it on every booking they already had.
     guest_reminder_phone = booking_in.payer.phone if payer.verified_at is None else None
-    # Frozen now, so a later rate change can't reprice this session.
-    attendee_rate_id = attendee.current_enrollment.rate_id if attendee.current_enrollment else None
 
     new_public_id = str(uuid4())
     manage_path = "manage-series" if db_booking_link.recurring else "manage-occurrence"
@@ -544,7 +525,6 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
                 **occurrence_policy(db_booking_link),
                 **series_policy(db_booking_link),
                 price_id=db_booking_link.price_id,
-                rate_id=attendee_rate_id,
                 google_event_id=google_event["id"],
             )
             db.add(series)
@@ -563,7 +543,7 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
                     series_id=series.id,
                     booking_type_id=series.booking_type_id,
                     **occurrence_policy(series),
-                    **copy_pricing(series),
+                    price_id=series.price_id,
                     google_event_id=google_event["id"],
                     start=occ_start,
                     end=occ_start + _duration,
@@ -586,7 +566,6 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
             booking_type_id=db_booking_link.booking_type_id,
             **occurrence_policy(db_booking_link),
             price_id=db_booking_link.price_id,
-            rate_id=attendee_rate_id,
             google_event_id=google_event["id"],
             status="confirmed",
         )
@@ -687,23 +666,22 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
 
     # --- Step 2: Insert new booking row ---
     # Inherits series_id, contacts, event type from original; gets new time and google_event_id
-    updated_booking = {
-        "public_id": new_public_id,
+    new_booking = Booking(
+        public_id=new_public_id,
         **booking_in.model_dump(),
-        "series_id": db_booking.series_id,
-        "google_event_id": new_google_event_id,
-        "status": "confirmed",
-        "booking_link_id": db_booking.booking_link_id,
-        "booking_type_id": db_booking.booking_type_id,
+        series_id=db_booking.series_id,
+        google_event_id=new_google_event_id,
+        status="confirmed",
+        booking_link_id=db_booking.booking_link_id,
+        booking_type_id=db_booking.booking_type_id,
         # Off the old row, not the link — moving a session must not restate its terms.
         **occurrence_policy(db_booking),
-        **copy_pricing(db_booking),
-        "payer_id": db_booking.payer_id,
-        "attendee_id": db_booking.attendee_id,
-        "sms_opt_in": db_booking.sms_opt_in,
-        "guest_reminder_phone": db_booking.guest_reminder_phone,
-    }
-    new_booking = Booking(**updated_booking)
+        price_id=db_booking.price_id,
+        payer_id=db_booking.payer_id,
+        attendee_id=db_booking.attendee_id,
+        sms_opt_in=db_booking.sms_opt_in,
+        guest_reminder_phone=db_booking.guest_reminder_phone,
+    )
     db.add(new_booking)
     try:
         db.flush()
@@ -724,9 +702,6 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
     # --- Step 3: Soft-delete original, then finalize ---
     db_booking.status = "rescheduled"
     db_booking.rescheduled_to = new_booking.id
-    # The session moved rows, so whatever was billing it has to follow — otherwise the replacement
-    # is swept as new work and the client pays twice for one session.
-    move_claim(db_booking, new_booking)
 
     # Standalone only: delete the old calendar event (series instance was already replaced by the patch above)
     if not is_series:
@@ -1152,11 +1127,6 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
     # included — nothing after the pivot survives), insert a NEW series row for the new pattern,
     # close the old one, materialize under the new series. A past row whose replacement is dropped
     # here keeps status='rescheduled' with rescheduled_to SET NULL — the move still happened.
-    doomed = db.query(Booking).filter(
-        Booking.series_id == db_series.id,
-        Booking.start >= datetime.now(UTC)
-    ).all()
-    release_draft_claims(db, doomed)
     db.query(Booking).filter(
         Booking.series_id == db_series.id,
         Booking.start >= datetime.now(UTC)
@@ -1181,7 +1151,7 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
         # Off the old series, not the link — moving a series must not restate its terms.
         **occurrence_policy(db_series),
         **series_policy(db_series),
-        **copy_pricing(db_series),
+        price_id=db_series.price_id,
         google_event_id=new_google_event["id"],
         payer_id=db_series.payer_id,
         attendee_id=db_series.attendee_id,
@@ -1213,7 +1183,7 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
             booking_link_id=db_series.booking_link_id,
             booking_type_id=new_series.booking_type_id,
             **occurrence_policy(new_series),
-            **copy_pricing(new_series),
+            price_id=new_series.price_id,
             timezone=booking_in.timezone,
             status="confirmed",
             payer_id=db_series.payer_id,

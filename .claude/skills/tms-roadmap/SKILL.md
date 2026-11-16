@@ -295,6 +295,15 @@ rather than trips through the slot picker, so a retired link's rules are read by
       `enrollments.payer_id` says who is billed — **not** `contact_managers`, which grants booking
       permission and can't choose between two parents sharing a child.
 
+      **Superseded by the invoice redesign (Pass D, in progress).** The claim (`invoice_id` on
+      bookings/items), `move_claim`/`release_*`, `covered_by_enrollment_id`, booking-side `rate_id`,
+      the overlap guard and the advisory lock are gone. Lines point at their source (unique where not
+      null); a booking is priced at invoice time from the attendee's covering stint; subscriptions
+      (`per_month` stints) bill per stint on an anniversary cycle with an included-minutes allowance
+      and overage, everything else on a per-payer calendar invoice; billing is past-only; invoice
+      uniqueness is two partial unique indexes. Drift detection, refresh, void-releases and reissue
+      are the next phase. CLAUDE.md's "Billing and invoicing" is the current spec.
+
 11. **Email + auth** — Auth gates at the route level (protected-route wrappers), so doing
     this after the subroute split (3) means gating the final route structure once, not redoing it
     after a later refactor.
@@ -417,6 +426,8 @@ rather than trips through the slot picker, so a retired link's rules are read by
 Concrete bugs, missing logic, and planned improvements — not yet implemented.
 
 ### Backend
+
+- **Input datetimes should be `AwareDatetime`.** Request schemas take a plain `datetime` (bookings, enrollments' `started_at`/`ended_at`), so a naive value gets in and is either assumed UTC or given a zone by `_convert_to_utc`. Pydantic's `AwareDatetime` rejects anything without an offset with a 422. Switch every input at once, so they stay consistent; for bookings this also retires the naive branch of `_convert_to_utc` and goes with dropping `Booking.timezone`.
 
 - **Split booking creation from series creation — `BookingCreate` vs `BookingSeriesCreate`, own endpoints.** Today `POST /bookings/` does both: it branches on `link.recurring` and either inserts one row or a `BookingSeries` plus N occurrences, off one schema carrying `recur_until`/`recur_count` that are meaningless for half its callers. **The read side already draws this line** — `GET /booking-series` and `GET /bookings/` are separate endpoints returning separate entities — so the write side reusing one schema is the inconsistency, not the split. A booking and a series are different things; that bookings can *originate* from either a standalone create or a series is fine and expected (it's what the timeline view merges).
   - **The objection that kept this open doesn't hold.** It was argued that the client can't know which endpoint to call, since `recurring` is server state — but `BookingPage` already fetches the link before it can render anything (it reads `duration_minutes`, `booker_can_set_recur_until`, `booker_can_set_count`), so `link.recurring` is in hand well before submit. No server rule gets replicated client-side.
@@ -588,37 +599,21 @@ Concrete bugs, missing logic, and planned improvements — not yet implemented.
 All of these came out of cross-referencing Lago (open-source usage billing) and Stripe Billing
 against what 10b built. Nothing here blocks anything; each is additive.
 
-- **Proration — part of calendar billing, not a separate feature.** Calendar cycles and proration
-  come as a pair: Lago's `calendar` billing time prorates the first period, its `anniversary` one
-  bills full periods and never has a stub. We chose calendar, so proration is the piece we owe it.
-  Design: bound the plan line by `max(started_on, period_start)` and `min(ended_on, period_end)`,
-  then `rate × days_covered / days_in_period`. Half-open both ends, **actual** calendar days (so a
-  full month is always the flat fee — the fraction only ever applies to a stub), round per line, and
-  put the range in the description so the client can check it.
-  **Deliberately not prorating on a rate change** — that needs effective-dated rates, a second
-  table, and rate history, which contradicts one-rate-per-stint. A mid-period rate change applies to
-  the whole period; that's a policy line, not a bug.
-  **Why it's deferred:** day-proration assumes value accrues continuously, which is true of SaaS and
-  false of "four sessions for $400". Join on the 26th and daily maths bills $77 for a session worth
-  $100. The session-shaped equivalent — start the plan on the 1st and let the stub bill per session
-  through the link price — needs no code and is explainable on the phone. Build daily proration only
-  when hand-adjusting the stub becomes routine.
+- ~~**Proration.**~~ — **resolved by not needing it.** Subscriptions bill on an anniversary cycle
+  from `started_at` and can only end or change on a cycle boundary, so there's never a partial cycle.
+  Hourly and per-session bill per booking, so they have nothing to prorate either.
 
-- **Anniversary billing** — `billing_time` per enrollment (`calendar` | `anniversary`) plus an
-  anchor date, Lago's shape. Calendar for everyone today. The real blocker isn't the column: a payer
-  can hold a subscription line *and* session lines in the same month, and session lines are
-  inherently calendar, so mixed cycles would put two period definitions on one document. Gyms get
-  away with anniversary because add-ons are settled at point of sale and never reach the invoice.
-  **So the actual dependency is payment collection** — take money at booking and the cycles stop
-  needing to agree.
+- ~~**Anniversary billing.**~~ — **built in the invoice redesign.** The blocker (subscription and
+  session lines on one document with two period definitions) went away by splitting them: a
+  subscription stint gets its own invoice per cycle, and everything else stays on the payer's
+  calendar invoice. No payment collection needed.
 
-- **Included sessions + overage** — `included_sessions` and `overage_rate` on a monthly enrollment,
-  so extras compute themselves instead of being marked by hand. The phone-plan model, and Stripe's
-  tiered pricing. Right at scale, wrong now: it forces rulings on rollover, proration, and what
-  counts as a used session. And `bookings.charge` survives it as the manual override either way, so
-  nothing built now is wasted.
+- ~~**Included sessions + overage.**~~ — **built in the invoice redesign, as minutes.**
+  `Enrollment.included_minutes` + `overage_rate_id` (per hour). Rulings: no rollover; cancelled
+  bookings count unless waived with `charge = 0`; rescheduled-away rows don't; a booking crossing the
+  limit splits. `bookings.charge` survives as the override, as predicted.
 
-- **Payment collection** — the dependency under anniversary billing, receipts, dunning and due
+- **Payment collection** — the dependency under receipts, dunning and due
   dates. `payment_status` exists as the hook. Deliberately skipped for now: due dates were
   considered and dropped, so nothing can be overdue and "who owes me what, since when" isn't
   answerable until this lands.
@@ -630,18 +625,10 @@ against what 10b built. Nothing here blocks anything; each is additive.
   manual window we have is the same thing with N unset, so it's a `Settings` field plus a daily job,
   not a change of model.
 
-- **Surfacing a stale draft — the one acknowledged gap in the current design.** Nothing holds a
-  source still any more, so a draft can show yesterday's numbers after a charge edit, a rate change,
-  or a session moving. Harmless to the invoice (lines are frozen, and delete-and-regenerate re-reads
-  everything) but nothing *tells* you. Two precedents, either of which would close it:
-  **Lago's `ready_to_be_refreshed`** — a source change marks affected drafts stale, and the draft is
-  explicitly refreshable within a grace period. The full Lago model needs `adjusted_fees` back too,
-  so overrides survive the rebuild. **Square's `PublishInvoice` `version`** — reject the finalize if
-  the invoice changed since the client read it; optimistic concurrency on the invoice, not a guard
-  on the sources. A cheaper third option was sketched and not built: no diff engine, just three
-  checks before finalize (a line's booking is now cancelled / moved out of the period / billable
-  work in the period isn't on the invoice). Deliberately deferred — the guards were a real cost in
-  daily use and staleness is so far hypothetical. Revisit if it actually bites.
+- ~~**Surfacing a stale draft.**~~ — **scheduled, Phase 3 of the invoice redesign.** The "cheaper
+  third option" grew into a real diff: every draft line against its source (changed / gone / new),
+  shown on load, applied by an explicit refresh, and finalize blocked until it's clean. Close to
+  Lago's `ready_to_be_refreshed`, computed rather than flagged.
 
 - **Blocking a customer from cancelling a session they've already paid for.** Cliniko's rule: a fully
   paid, closed invoice disables the patient's online cancellation link, and an admin has to do it
