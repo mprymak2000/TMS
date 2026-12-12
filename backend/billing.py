@@ -4,15 +4,16 @@ A booking or item is billed when a line points at it. Bookings and items know no
 invoicing; unique indexes on the lines stop anything being billed twice. Lines are snapshots, made
 once and never re-derived; a source changing afterwards doesn't touch them.
 
-One question routes every past booking: was the attendee on a subscription stint when it started?
+One question routes every past booking: was the attendee on a subscription when it started?
 
-    yes  -> that stint's subscription invoice, one per cycle (anniversary of started_at): the fee,
+    yes  -> that enrollment's subscription invoice, one per cycle (anniversary of started_at): the fee,
             plus each booking priced against the included minutes, then overage
     no   -> the payer's calendar invoice for that month (all attendees), or ad hoc,
-            priced charge ?? (covering stint ? its rate : link price)
+            priced charge ?? (covering enrollment ? its rate on that date : the booking's rate)
 
-Items with an attendee route the same way, dated at `created`; payer-level items go on the payer's
-first invoice of either kind. Billing is past-only. Periods are worked out in business time and
+Items route the same way, dated at `issued_at`, and only the draft for the period that date falls
+in takes them; payer-level items go on whichever of the payer's period drafts covering that date
+runs first. Billing is past-only. Periods are worked out in business time and
 stored as UTC.
 """
 from datetime import UTC, datetime, timedelta
@@ -24,7 +25,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from models import Booking, Enrollment, Invoice, InvoiceItem, InvoiceLine, Price
+from models import Booking, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine, Rate
 
 
 def money(value) -> Decimal:
@@ -43,33 +44,20 @@ def _minutes(start: datetime, end: datetime) -> int:
     return round((_sqlite_utc(end) - _sqlite_utc(start)).total_seconds() / 60)
 
 
-def resolve_price(db: Session, amount: float, unit: str) -> Price:
-    """The live Price row for this amount+unit, created if it doesn't exist yet. Dedup is what lets
-    clients on the same price share a row, so one UPDATE can move them all."""
-    amount = money(amount)
-    price = db.query(Price).filter(
-        Price.amount == amount, Price.unit == unit, Price.archived_at.is_(None),
-    ).first()
-    if price is None:
-        price = Price(amount=amount, unit=unit)
-        db.add(price)
-        db.flush()
-    return price
-
-
-def _by_unit(price: Price, start: datetime, end: datetime) -> Decimal:
-    if price.unit == "per_hour":
-        return round(price.amount * _minutes(start, end) / 60, 2)
-    return price.amount
+def _by_unit(rate: Rate, start: datetime, end: datetime) -> Decimal:
+    if rate.unit == "per_hour":
+        return round(rate.amount * _minutes(start, end) / 60, 2)
+    return rate.amount
 
 
 def booking_amount(booking: Booking) -> Decimal | None:
-    """charge ?? (covering stint ? its rate : link price). None means unpriced."""
+    """charge ?? (covering enrollment ? its rate on that date : the booking's rate). None means unpriced."""
     if booking.charge is not None:
         return booking.charge
-    if booking.covering_stint is not None:
-        return _by_unit(booking.covering_stint.rate, booking.start, booking.end)
-    return None if booking.price is None else _by_unit(booking.price, booking.start, booking.end)
+    if booking.covering_enrollment is not None:
+        rate = booking.covering_enrollment.rate_on(_sqlite_utc(booking.start))
+        return _by_unit(rate, booking.start, booking.end)
+    return None if booking.rate is None else _by_unit(booking.rate, booking.start, booking.end)
 
 
 def line_charged_amount(line: InvoiceLine) -> Decimal:
@@ -81,30 +69,29 @@ def line_charged_amount(line: InvoiceLine) -> Decimal:
     return line.amount
 
 
-def allocate_subscription_minutes(sessions: list[Booking], included_minutes: int | None, overage_rate: Price | None):
+def allocate_subscription_minutes(sessions: list[Booking], rate: Rate):
     """Sessions in date order -> (session, amount, overage_minutes) for each.
 
-    Each session uses up allowance until it runs out; the one crossing the limit splits into a
-    covered part and an overage part. A charged session bills its charge and uses none of it.
-    No rollover: callers pass one month at a time.
+    Each session uses up the rate's included minutes until they run out; the one crossing the limit
+    splits into a covered part and an overage part. No rollover: callers pass one cycle at a time.
+    `charge` is ignored: it's calendar-only. The fee covers everything, cancellations included.
     """
-    if included_minutes is None:
-        raise ValueError("This subscription has no included time set")
-    left = included_minutes
+    left = rate.included_minutes
     result = []
     for session in sessions:
-        if session.charge is not None:
-            result.append((session, session.charge, 0))
-            continue
+        # Use up what's left, then bill the rest as overage.
         minutes = _minutes(session.start, session.end)
         covered = min(minutes, left)
         left -= covered
         over = minutes - covered
-        if over and overage_rate is None:
-            raise ValueError("This subscription is over its included time but has no overage rate")
-        amount = round(overage_rate.amount * over / 60, 2) if over else Decimal("0.00")
+        amount = round(rate.overage_amount * over / 60, 2) if over else Decimal("0.00")
         result.append((session, amount, over))
     return result
+
+
+def is_subscription():
+    """SQL: the enrollment is on a monthly rate. Every row has the same unit, so any will do."""
+    return Enrollment.rates.any(EnrollmentRate.rate.has(Rate.unit == "per_month"))
 
 
 def billable():
@@ -113,7 +100,7 @@ def billable():
     return and_(
         ~Booking.invoice_line.has(),
         Booking.start < datetime.now(UTC),
-        ~Booking.covering_stint.has(Enrollment.rate.has(Price.unit == "per_month")),
+        ~Booking.covering_enrollment.has(is_subscription()),
         or_(Booking.status == "confirmed", Booking.charge.isnot(None)),
     )
 
@@ -123,7 +110,7 @@ def billable_item():
     a subscription when it was recorded (those go on the subscription invoice)."""
     return and_(
         ~InvoiceItem.invoice_line.has(),
-        ~InvoiceItem.covering_stint.has(Enrollment.rate.has(Price.unit == "per_month")),
+        ~InvoiceItem.covering_enrollment.has(is_subscription()),
     )
 
 
@@ -135,10 +122,10 @@ def _month_bounds(at: datetime, tz: ZoneInfo) -> tuple[datetime, datetime]:
     return month_start.astimezone(UTC), month_end.astimezone(UTC)
 
 
-def _cycle_bounds(stint: Enrollment, at: datetime, tz: ZoneInfo) -> tuple[datetime, datetime]:
+def _cycle_bounds(enrollment: Enrollment, at: datetime, tz: ZoneInfo) -> tuple[datetime, datetime]:
     """The subscription cycle around `at`, counted in whole months from started_at, as UTC. The
     31st falls on the last day of shorter months."""
-    anchor = _sqlite_utc(stint.started_at).astimezone(tz)
+    anchor = _sqlite_utc(enrollment.started_at).astimezone(tz)
     local = at.astimezone(tz)
     months = (local.year - anchor.year) * 12 + (local.month - anchor.month)
     if anchor + relativedelta(months=months) > local:
@@ -148,43 +135,115 @@ def _cycle_bounds(stint: Enrollment, at: datetime, tz: ZoneInfo) -> tuple[dateti
     return cycle_start.astimezone(UTC), cycle_end.astimezone(UTC)
 
 
-def calendar_payers(db: Session, at: datetime, settings) -> set[int]:
+def switch_date(enrollment: Enrollment, effective_at: datetime, tz: ZoneInfo) -> datetime:
+    """When a price hike reaches this enrollment. A subscription keeps the cycle it paid for and
+    switches at its first renewal on or after the effective date; hourly / per session switches on
+    the date itself. Never before the enrollment starts."""
+    started_at = _sqlite_utc(enrollment.started_at)
+    if effective_at <= started_at:
+        return started_at
+    if enrollment.unit != "per_month":
+        return effective_at
+    cycle_start, cycle_end = _cycle_bounds(enrollment, effective_at, tz)
+    if cycle_start == effective_at:
+        return effective_at
+    return cycle_end
+
+
+def calendar_payers(db: Session, at: datetime, settings, skip_invoiced: bool = False) -> set[int]:
     """Payers with something for the calendar invoice of the month around `at`: a billable booking
-    that month, or a billable item. Returns set of payer IDs"""
+    that month, or a billable item. Returns set of payer IDs.
+
+    `skip_invoiced`:
+    - True (the automation job): leave out payers who already have a calendar invoice for that month, voided
+      included, so a voided month is never redrafted on its own.
+    - False (`POST /invoices/calendar`, by hand): keep them, so a voided month can be drafted again.
+      Payers with a live invoice that month are stopped by `InvoiceExists` instead."""
+    # The month around `at`, in business time
     tz = ZoneInfo(settings.business_timezone)
     start, end = _month_bounds(at, tz)
 
+    # Payers with an unbilled session that started this month
     booking_query = select(Booking.payer_id).where(
         billable(),
         Booking.start >= start,
         Booking.start < end,
     ).distinct()
-    item_query = select(InvoiceItem.payer_id).where(billable_item()).distinct()
+    # Payers with an unbilled invoice item issued this month
+    item_query = select(InvoiceItem.payer_id).where(
+        billable_item(),
+        InvoiceItem.issued_at >= start,
+        InvoiceItem.issued_at < end,
+    ).distinct()
+    payer_ids = set(db.scalars(booking_query)) | set(db.scalars(item_query))
 
-    return set(db.scalars(booking_query)) | set(db.scalars(item_query))
+    # Job only: drop payers whose month already has any kind of invoice (final, void, etc.). This is what
+    # enforced BUSINESS RULE: the automation job drafts each billing period once.
+    if skip_invoiced:
+        invoiced_query = select(Invoice.payer_id).where(
+            Invoice.subscription_enrollment_id.is_(None),  # calendar, not subscription
+            Invoice.period_start == start,                 # this month (ad hoc has none)
+        )
+        payer_ids -= set(db.scalars(invoiced_query))
+    return payer_ids
+
+
+def _usage_sessions(enrollment: Enrollment, usage_start: datetime, usage_end: datetime):
+    """SQL: the enrollment's unbilled sessions in one cycle. Confirmed and cancelled both use the
+    allowance; rescheduled-away rows don't."""
+    return select(Booking).where(
+        ~Booking.invoice_line.has(),                       # not billed yet
+        Booking.attendee_id == enrollment.contact_id,      # this client's
+        Booking.start >= usage_start,                      # inside the cycle
+        Booking.start < usage_end,
+        Booking.status.in_(("confirmed", "cancelled")),    # not rescheduled away
+    )
 
 
 def due_subscription_cycles(db: Session, settings) -> list[tuple[int, datetime]]:
-    """(stint id, cycle start) for each subscription whose last full cycle has no invoice yet.
-    Voided invoices count, so a void isn't silently redrafted. Counterpart to calendar_payers() for the per-month path."""
+    """(enrollment id, cycle start) for every cycle that has started and has no invoice yet, not just
+    the latest. Includes the final usage-only cycle (starting at ended_at) once it has come.
+    Voided invoices count, so a void isn't silently redrafted. Counterpart to calendar_payers() for
+    the per-month path.
+
+    An ended subscription is done once its final invoice exists. It's always drafted, $0 included,
+    so that one row is what says so. Two queries, however many subscriptions or cycles."""
     tz = ZoneInfo(settings.business_timezone)
     now = datetime.now(UTC)
-    stint_query = select(Enrollment).join(Price, Enrollment.rate_id == Price.id).where(Price.unit == "per_month")
+    final_invoiced = select(Invoice.id).where(
+        Invoice.subscription_enrollment_id == Enrollment.id,  # this subscription's
+        Invoice.period_start == Enrollment.ended_at,          # final invoice (voided counts)
+    ).exists()
+    enrollment_query = select(Enrollment).where(
+        is_subscription(),                  # subscriptions only
+        or_(
+            Enrollment.ended_at.is_(None),  # still open
+            ~final_invoiced,                # or ended, final invoice not drafted yet
+        ),
+    )
+    enrollments = db.scalars(enrollment_query).all()
+
+    # Every cycle these subscriptions already have an invoice for, in one query.
+    enrollment_ids = [enrollment.id for enrollment in enrollments]
+    invoice_query = select(Invoice.subscription_enrollment_id, Invoice.period_start).where(
+        Invoice.subscription_enrollment_id.in_(enrollment_ids),  # these subscriptions' (voided counts)
+    )
+    invoiced = {
+        (enrollment_id, _sqlite_utc(period_start))
+        for enrollment_id, period_start in db.execute(invoice_query)
+    }
 
     due = []
-    for stint in db.scalars(stint_query):
-        # The cycle before the current one.
-        current_start, _ = _cycle_bounds(stint, now, tz)
-        start, end = _cycle_bounds(stint, current_start - timedelta(microseconds=1), tz)
-        ended_at = stint.ended_at and _sqlite_utc(stint.ended_at)
-        if start < _sqlite_utc(stint.started_at) or (ended_at is not None and end > ended_at):
-            continue  # not inside the stint
-        invoiced = db.scalar(select(Invoice.id).where(
-            Invoice.subscription_enrollment_id == stint.id,
-            Invoice.period_start == start,
-        ).limit(1))
-        if invoiced is None:
-            due.append((stint.id, start))
+    for enrollment in enrollments:
+        ended_at = enrollment.ended_at and _sqlite_utc(enrollment.ended_at)
+        cycle_start = _sqlite_utc(enrollment.started_at)
+        # Walk the cycles from the start. Stop at now, or after the final one (starting at ended_at).
+        while cycle_start <= now and (ended_at is None or cycle_start <= ended_at):
+            if (enrollment.id, cycle_start) not in invoiced:
+                due.append((enrollment.id, cycle_start))
+            # The next cycle starts where this one ends.
+            _, this_cycle_end = _cycle_bounds(enrollment, cycle_start, tz)
+            cycle_start = this_cycle_end
     return due
 
 
@@ -228,10 +287,15 @@ def _save(db: Session, invoice: Invoice) -> Invoice:
 
 def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -> Invoice | None:
     """The payer's invoice for the calendar month around `at`: their billable sessions that started
-    that month (all attendees), plus any pending items. None if there's nothing to bill."""
+    that month (all attendees), plus their billable invoice items issued that month. None if there's
+    nothing to bill.
+
+    Both are bounded by the month, so nothing from another month is swept in. An item released by a
+    void stays in its own month and waits for that month to be drafted again."""
     tz = ZoneInfo(settings.business_timezone)
     start, end = _month_bounds(at, tz)
 
+    # Unbilled sessions that started this month
     booking_query = select(Booking).where(
         billable(),
         Booking.payer_id == payer_id,
@@ -240,7 +304,13 @@ def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -
     ).order_by(Booking.start)
     bookings = db.scalars(booking_query).all()
 
-    item_query = select(InvoiceItem).where(billable_item(), InvoiceItem.payer_id == payer_id)
+    # Unbilled invoice items issued this month
+    item_query = select(InvoiceItem).where(
+        billable_item(),
+        InvoiceItem.payer_id == payer_id,
+        InvoiceItem.issued_at >= start,
+        InvoiceItem.issued_at < end,
+    ).order_by(InvoiceItem.issued_at)
     items = db.scalars(item_query).all()
 
     lines = []
@@ -258,57 +328,77 @@ def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -
     return _save(db, invoice)
 
 
-def draft_subscription_invoice(db: Session, stint: Enrollment, at: datetime, settings) -> Invoice:
-    """The stint's invoice for the cycle around `at`: the fee, one line per session in the cycle
-    (priced against the allowance), plus the payer's pending items.
+def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime, settings) -> Invoice:
+    """The enrollment's invoice for the cycle around `at`. Fee ahead, usage behind:
+    - this cycle's fee
+    - the previous cycle's sessions, priced against its allowance
+    - invoice items issued in the previous cycle (this enrollment's, plus payer-level ones)
+
+    Usage is bounded by the previous cycle, so nothing older is swept in. The first cycle has no
+    previous one, so it's the fee alone.
+
+    The cycle starting at `ended_at` is the final invoice: no fee, just the last cycle's usage.
+    Always drafted, even with nothing on it: it's what marks the subscription done.
 
     Raises:
-        ValueError: the cycle isn't inside the stint, hasn't ended yet, or is already invoiced.
+        ValueError: the cycle isn't inside the enrollment (or its final one), or hasn't started yet.
+        InvoiceExists: this cycle is already invoiced.
     """
     tz = ZoneInfo(settings.business_timezone)
-    start, end = _cycle_bounds(stint, at, tz)
+    start, end = _cycle_bounds(enrollment, at, tz)
 
-    started_at = _sqlite_utc(stint.started_at)
-    ended_at = stint.ended_at and _sqlite_utc(stint.ended_at)
-    if start < started_at or (ended_at is not None and end > ended_at):
+    started_at = _sqlite_utc(enrollment.started_at)
+    ended_at = enrollment.ended_at and _sqlite_utc(enrollment.ended_at)
+    is_final = ended_at is not None and start == ended_at
+    if start < started_at or (ended_at is not None and start > ended_at):
         raise ValueError("That date isn't inside this subscription")
-    if end > datetime.now(UTC):
-        raise ValueError("This cycle hasn't ended yet")
+    if start > datetime.now(UTC):
+        raise ValueError("This cycle hasn't started yet")
 
-    # Confirmed and cancelled both use the allowance; rescheduled-away rows don't.
-    session_query = select(Booking).where(
-        ~Booking.invoice_line.has(),
-        Booking.attendee_id == stint.contact_id,
-        Booking.start >= start,
-        Booking.start < end,
-        Booking.status.in_(("confirmed", "cancelled")),
-    ).order_by(Booking.start)
-    sessions = db.scalars(session_query).all()
+    # The previous cycle's usage, priced on the rate that cycle ran on. None on the first cycle.
+    # Late sessions from older, finalized cycles aren't swept: they show in the missed view and are
+    # added by hand at a typed price.
+    payer_id = enrollment.payer_id or enrollment.contact_id
+    allocated = []
+    items = []
+    if start != started_at:
+        usage_start, usage_end = _cycle_bounds(enrollment, start - timedelta(microseconds=1), tz)
+        session_query = _usage_sessions(enrollment, usage_start, usage_end).order_by(Booking.start)
+        sessions = db.scalars(session_query).all()
+        allocated = allocate_subscription_minutes(sessions, enrollment.rate_on(usage_start))
 
-    payer_id = stint.payer_id or stint.contact_id
-    # This stint's items, plus payer-level ones.
-    item_query = select(InvoiceItem).where(
-        ~InvoiceItem.invoice_line.has(),
-        InvoiceItem.payer_id == payer_id,
-        or_(InvoiceItem.covering_stint.has(Enrollment.id == stint.id), InvoiceItem.attendee_id.is_(None)),
-    )
-    items = db.scalars(item_query).all()
+        # Invoice items issued in the previous cycle
+        item_query = select(InvoiceItem).where(
+            ~InvoiceItem.invoice_line.has(),       # not billed yet
+            InvoiceItem.payer_id == payer_id,      # this payer's
+            InvoiceItem.issued_at >= usage_start,  # inside the previous cycle
+            InvoiceItem.issued_at < usage_end,
+            or_(
+                InvoiceItem.covering_enrollment.has(Enrollment.id == enrollment.id),  # issued during this enrollment
+                InvoiceItem.attendee_id.is_(None),                                    # or payer-level
+            ),
+        ).order_by(InvoiceItem.issued_at)
+        items = db.scalars(item_query).all()
 
-    client = stint.contact
-    lines = [InvoiceLine(
-        enrollment_id=stint.id,
-        description=f"{client.first_name} {client.last_name} — subscription",
-        amount=stint.rate.amount,
-    )]
-    allocated = allocate_subscription_minutes(sessions, stint.included_minutes, stint.overage_rate)
-    for session, amount, _overage_minutes in allocated:
+    # Fee for this cycle, on the rate it starts on. None on the final invoice.
+    lines = []
+    if not is_final:
+        client = enrollment.contact
+        fee_dates = f"{start.astimezone(tz):%b %-d} – {end.astimezone(tz):%b %-d}"
+        lines.append(InvoiceLine(
+            enrollment_id=enrollment.id,
+            description=f"{client.first_name} {client.last_name} — subscription {fee_dates}",
+            amount=enrollment.rate_on(start).amount,
+        ))
+    # Then the previous cycle's sessions and any pending items.
+    for session, amount, _ in allocated:
         lines.append(_booking_line(session, amount, tz))
     for item in items:
         lines.append(_item_line(item))
 
     invoice = Invoice(
         payer_id=payer_id,
-        subscription_enrollment_id=stint.id,
+        subscription_enrollment_id=enrollment.id,
         period_start=start,
         period_end=end,
         lines=lines,
@@ -343,7 +433,7 @@ def set_invoice_lines(
     # Subscription bookings are priced against each other, so they can't be picked by hand.
     # Corrections go in as a charge or credit.
     if invoice.subscription_enrollment_id is not None and set(booking_ids) != current_bookings:
-        raise ValueError("A subscription invoice's sessions can't be changed. Add a charge or credit instead.")
+        raise ValueError("A subscription invoice's sessions can't be changed. Add an invoice item instead.")
 
     # Drop lines no longer wanted.
     for line in list(invoice.lines):
@@ -379,7 +469,7 @@ def set_invoice_lines(
         )
         items = db.scalars(item_query).all()
         if len(items) != len(new_item_ids):
-            raise ValueError("One or more charges aren't this payer's, or can't be billed")
+            raise ValueError("One or more invoice items aren't this payer's, or can't be billed")
         for item in items:
             invoice.lines.append(_item_line(item))
 

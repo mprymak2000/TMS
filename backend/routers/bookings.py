@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, tuple_
 
 from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
-from billing import billable, booking_amount
+from billing import billable, booking_amount, money
 from database import get_db, get_settings
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from gcal import SCOPES, get_calendar_service
@@ -224,7 +224,7 @@ def get_bookings(
     raw_materialized = scoped_materialized_query.all()
     materialized_hit_limit = len(raw_materialized) > page_size
     if unbilled:
-        # Priced and filtered rather than just fetched: a session covered by a monthly plan would
+        # Priced and filtered rather than just fetched: a session covered by a monthly rate would
         # claim with no line (set_invoice_sources silently no-ops it), so it doesn't belong in a
         # list of things that are actually addable. would_bill is what the picker shows per row.
         #
@@ -524,7 +524,7 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
                 booking_type_id=db_booking_link.booking_type_id,
                 **occurrence_policy(db_booking_link),
                 **series_policy(db_booking_link),
-                price_id=db_booking_link.price_id,
+                rate_id=db_booking_link.rate_id,
                 google_event_id=google_event["id"],
             )
             db.add(series)
@@ -543,7 +543,7 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
                     series_id=series.id,
                     booking_type_id=series.booking_type_id,
                     **occurrence_policy(series),
-                    price_id=series.price_id,
+                    rate_id=series.rate_id,
                     google_event_id=google_event["id"],
                     start=occ_start,
                     end=occ_start + _duration,
@@ -565,7 +565,7 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
             guest_reminder_phone=guest_reminder_phone,
             booking_type_id=db_booking_link.booking_type_id,
             **occurrence_policy(db_booking_link),
-            price_id=db_booking_link.price_id,
+            rate_id=db_booking_link.rate_id,
             google_event_id=google_event["id"],
             status="confirmed",
         )
@@ -581,11 +581,20 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
         raise HTTPException(status_code=500, detail="Booking failed, calendar event rolled back")
 
 
+def _require_not_finalized(booking: Booking) -> None:
+    """409 if a finalized invoice bills this booking.
+    BUSINESS RULE: a billed session is locked until its invoice is voided."""
+    line = booking.invoice_line
+    if line is not None and line.invoice.status == "finalized":
+        raise HTTPException(status_code=409, detail="This session is on a finalized invoice. Void the invoice first")
+
+
 def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: Session, service) -> Booking:
     """Reschedule saga — calendar patch/replace + new Booking row + soft-delete original + compensation.
     Caller is responsible for all policy checks (status, notice window, is-rescheduling-allowed)
     before calling this. Helper assumes the booking is valid to reschedule."""
     # Guarded here rather than per-route, so all callers are covered (admin, manage-occurrence, request approval).
+    _require_not_finalized(db_booking)
     require_link_not_archived(db_booking.booking_link)
     require_slot_in_schedule(db, db_booking.booking_link, booking_in.tutor_id, booking_in.start, booking_in.end)
 
@@ -676,7 +685,7 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
         booking_type_id=db_booking.booking_type_id,
         # Off the old row, not the link — moving a session must not restate its terms.
         **occurrence_policy(db_booking),
-        price_id=db_booking.price_id,
+        rate_id=db_booking.rate_id,
         payer_id=db_booking.payer_id,
         attendee_id=db_booking.attendee_id,
         sms_opt_in=db_booking.sms_opt_in,
@@ -823,15 +832,21 @@ def update_booking_series(id: str, booking_in: BookingSeriesUpdate, db: Session 
 
 @router.put("/{ref}", response_model=BookingResponse)
 def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
-    """Plain-column update: contact info, no-show flag, kind label, governing link.
-
-    Editing `charge` while a draft invoice holds this booking is allowed and does **not** reach the
-    invoice — that line's amount was frozen when it was generated. The draft keeps the old number
-    until someone regenerates it. No platform checked guards this (Cliniko just marks the
-    appointment as invoiced), and guarding it meant a 409 during ordinary work.
-    """
+    """Plain-column update: no-show flag, charge, kind label, governing link, policy.
+    On a draft invoice the draft flags the change; on a finalized one it's refused (void first)."""
     db_booking = resolve_ref(ref, db, settings)
+    _require_not_finalized(db_booking)
     _validate_link_and_type(booking_in.booking_link_id, booking_in.booking_type_id, db)
+
+    # charge is calendar-only: a subscription's fee covers everything. Only a new or changed charge
+    # is refused, since this PUT resends the current one and an old one may predate the subscription.
+    enrollment = db_booking.covering_enrollment
+    on_subscription = enrollment is not None and enrollment.unit == "per_month"
+    charge_changed = booking_in.charge is not None and (
+        db_booking.charge is None or money(booking_in.charge) != db_booking.charge
+    )
+    if on_subscription and charge_changed:
+        raise HTTPException(status_code=409, detail="A subscription session can't have a charge")
 
     for key, value in booking_in.model_dump().items():
         setattr(db_booking, key, value)
@@ -883,6 +898,10 @@ def permanently_delete_booking(ref: str, cascade: bool = False, db: Session = De
         while current is not None:
             predecessors.append(current)
             current = db.query(Booking).filter(Booking.rescheduled_to == current.id).first()
+
+    # Nothing on a finalized invoice is deleted, predecessors included
+    for booking in [db_booking, *predecessors]:
+        _require_not_finalized(booking)
 
     # Save all relationship-accessed values upfront before any op that could expire the session
     calendar_id = db_booking.tutor.calendar_id
@@ -1151,7 +1170,7 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
         # Off the old series, not the link — moving a series must not restate its terms.
         **occurrence_policy(db_series),
         **series_policy(db_series),
-        price_id=db_series.price_id,
+        rate_id=db_series.rate_id,
         google_event_id=new_google_event["id"],
         payer_id=db_series.payer_id,
         attendee_id=db_series.attendee_id,
@@ -1183,7 +1202,7 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
             booking_link_id=db_series.booking_link_id,
             booking_type_id=new_series.booking_type_id,
             **occurrence_policy(new_series),
-            price_id=new_series.price_id,
+            rate_id=new_series.rate_id,
             timezone=booking_in.timezone,
             status="confirmed",
             payer_id=db_series.payer_id,
@@ -1280,6 +1299,7 @@ def _cancel_booking(db_booking: Booking, db: Session, service) -> Booking:
     """Cancel saga — calendar op + DB soft-delete + compensation on failure.
     Caller is responsible for all policy checks (status, notice window, is-cancellation-allowed)
     before calling this. Helper assumes the booking is valid to cancel."""
+    _require_not_finalized(db_booking)  # here so every cancel route is covered
     # Save all relationship-accessed values upfront before any op that could expire the session
     calendar_id = db_booking.tutor.calendar_id
     event_id = db_booking.google_event_id

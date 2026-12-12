@@ -53,7 +53,7 @@ def test_create_lesson_no_overrides(client, setup):
     assert response.status_code == 201
 
     data = response.json()
-    assert data["fee"] == lesson["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson["hrs"] * enrollment["current_rate"]["amount"]
     assert data["tutor_payout"] == lesson["hrs"] * tutor["pay_rate"]
     assert not data["is_fee_overridden"]
     assert not data["is_tutor_payout_overridden"]
@@ -83,7 +83,7 @@ def test_create_lesson_tutor_pay_override_only(client, setup):
 
     # tutor payout is flat and not calculated, rest is calculated normally
     data = response.json()
-    assert data["fee"] == lesson["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson["hrs"] * enrollment["current_rate"]["amount"]
     assert data["tutor_payout"] == lesson["tutor_pay_override"]
     assert not data["is_fee_overridden"]
     assert data["is_tutor_payout_overridden"]
@@ -99,7 +99,7 @@ def test_create_cancelled_lesson_fee_override(client, setup):
 
     data = response.json()
     assert data["fee"] == lesson["fee_override"]
-    assert data["tutor_payout"] == lesson["fee_override"] * (tutor["pay_rate"] / enrollment["rate"])
+    assert data["tutor_payout"] == lesson["fee_override"] * (tutor["pay_rate"] / enrollment["current_rate"]["amount"])
     assert data["is_fee_overridden"]
     assert not data["is_tutor_payout_overridden"]
 
@@ -137,7 +137,7 @@ def test_create_lesson_owner_as_tutor(client, setup):
     assert response.status_code == 201
 
     data = response.json()
-    assert data["fee"] == lesson["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson["hrs"] * enrollment["current_rate"]["amount"]
     assert data["tutor_payout"] == 0
     assert not data["is_fee_overridden"]
     assert not data["is_tutor_payout_overridden"]
@@ -226,7 +226,7 @@ def test_update_lesson(client, setup_update):
     assert data["pay_status"] == lesson_updated["pay_status"]
     assert data["notes"] == lesson_updated["notes"]
     # db derived/calculated fields:
-    assert data["fee"] == lesson_updated["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson_updated["hrs"] * enrollment["current_rate"]["amount"]
     assert not data["is_fee_overridden"]
     assert data["tutor_payout"] == lesson_updated["hrs"] * tutor["pay_rate"]
     assert not data["is_tutor_payout_overridden"]
@@ -258,7 +258,7 @@ def test_update_lesson_no_fee_override(client, setup_update):
     assert response.status_code == 200
 
     data = response.json()
-    assert data["fee"] == lesson_updated["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson_updated["hrs"] * enrollment["current_rate"]["amount"]
     assert not data["is_fee_overridden"]
     assert data["tutor_payout"] == lesson_updated["hrs"] * tutor["pay_rate"]
     assert not data["is_tutor_payout_overridden"]
@@ -274,7 +274,7 @@ def test_update_lesson_add_tutor_pay_override(client, setup_update):
     assert response.status_code == 200
 
     data = response.json()
-    assert data["fee"] == lesson_updated["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson_updated["hrs"] * enrollment["current_rate"]["amount"]
     assert not data["is_fee_overridden"]
     assert data["tutor_payout"] == lesson_updated["tutor_pay_override"]
     assert data["is_tutor_payout_overridden"]
@@ -290,7 +290,7 @@ def test_update_lesson_remove_tutor_pay_override(client, setup_update):
     assert response.status_code == 200
 
     data = response.json()
-    assert data["fee"] == lesson_updated["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson_updated["hrs"] * enrollment["current_rate"]["amount"]
     assert not data["is_fee_overridden"]
     assert data["tutor_payout"] == lesson_updated["hrs"] * tutor["pay_rate"]
     assert not data["is_tutor_payout_overridden"]
@@ -308,7 +308,7 @@ def test_update_lesson_occurred_to_cancelled(client, setup_update):
     data = response.json()
     assert data["fee"] == lesson_updated["fee_override"]
     assert data["is_fee_overridden"]
-    assert data["tutor_payout"] == lesson_updated["fee_override"] * (tutor["pay_rate"] / enrollment["rate"])
+    assert data["tutor_payout"] == lesson_updated["fee_override"] * (tutor["pay_rate"] / enrollment["current_rate"]["amount"])
     assert not data["is_tutor_payout_overridden"]
 
 # case 7: cancelled (hrs = 0, fee_override) -> lesson occurred (hrs > 0, no fee_override)
@@ -322,7 +322,7 @@ def test_update_lesson_cancelled_to_occurred(client, setup_update):
     assert response.status_code == 200
 
     data = response.json()
-    assert data["fee"] == lesson_updated["hrs"] * enrollment["rate"]
+    assert data["fee"] == lesson_updated["hrs"] * enrollment["current_rate"]["amount"]
     assert not data["is_fee_overridden"]
     assert data["tutor_payout"] == lesson_updated["hrs"] * tutor["pay_rate"]
     assert not data["is_tutor_payout_overridden"]
@@ -420,10 +420,10 @@ def test_bulk_create_lessons(client, setup):
     data = response.json()
     assert len(data) == 3
     assert all("id" in l for l in data)
-    assert data[0]["fee"] == lessons[0]["hrs"] * enrollment["rate"]
-    assert data[1]["fee"] == lessons[1]["hrs"] * enrollment["rate"]
+    assert data[0]["fee"] == lessons[0]["hrs"] * enrollment["current_rate"]["amount"]
+    assert data[1]["fee"] == lessons[1]["hrs"] * enrollment["current_rate"]["amount"]
     assert data[2]["fee"] == lessons[2]["fee_override"]
-    assert data[2]["tutor_payout"] == lessons[2]["fee_override"] * (tutor["pay_rate"] / enrollment["rate"])
+    assert data[2]["tutor_payout"] == lessons[2]["fee_override"] * (tutor["pay_rate"] / enrollment["current_rate"]["amount"])
 
 # atomicity: one bad enrollment_id → nothing created
 def test_bulk_create_lessons_bad_enrollment_rolls_back(client, setup):

@@ -2459,18 +2459,24 @@ def test_unbilled_cursor_round_trips(client):
     unbilled list longer than one page could never be paged past the first."""
     tutor, availability = make_tutor_with_schedule(client)
     # Priced, or booking_amount returns None and the unbilled filter drops both rows.
+    rate = client.post("/rates/", json={"name": "Session", "amount": 80, "unit": "per_session"}).json()
     link = client.post("/booking_links/", json={
-        **booking_link_standalone, "availability": availability, "price": 80, "price_unit": "per_session",
+        **booking_link_standalone, "availability": availability, "rate_id": rate["id"],
     }).json()
-    with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
-        for day in (10, 11):
-            client.post("/bookings/", json={
-                **booking_payload, "tutor_id": tutor["id"], "booking_link_id": link["id"],
-                "start": f"2099-06-{day}T16:00:00", "end": f"2099-06-{day}T17:00:00",
-            })
+    payer_id = client.post("/contacts/", json={"first_name": "Pay", "last_name": "Er"}).json()["id"]
+    # Billing is past-only, so the two sessions are last week's, built as rows (no calendar call)
+    with TestingSessionLocal() as db:
+        for days_ago in (7, 6):
+            start = datetime.now(UTC).replace(microsecond=0) - timedelta(days=days_ago)
+            db.add(Booking(
+                tutor_id=tutor["id"], booking_link_id=link["id"], rate_id=rate["id"],
+                payer_id=payer_id, attendee_id=payer_id, start=start, end=start + timedelta(hours=1),
+                google_event_id=f"evt-{uuid4().hex[:8]}",
+            ))
+        db.commit()
 
-    payer_id = client.get("/bookings/?time_min=2099-01-01T00:00:00").json()["items"][0]["payer"]["id"]
-    base = f"/bookings/?time_min=2099-01-01T00:00:00&unbilled=true&payer_ids={payer_id}&page_size=1"
+    time_min = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    base = f"/bookings/?time_min={time_min}&unbilled=true&payer_ids={payer_id}&page_size=1"
     page1 = client.get(base).json()
     assert len(page1["items"]) == 1
     assert page1["next_cursor"] is not None

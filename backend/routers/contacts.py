@@ -1,14 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from billing import resolve_price
 from booking_utils import normalize_email
 from database import get_db
-from models import Booking, BookingSeries, Contact, ContactManager, Enrollment, Lesson
+from models import Booking, BookingSeries, Contact, ContactManager, Enrollment, Invoice, InvoiceItem
 from schemas import (
     ContactCreate, ContactListResponse, ContactPagedResponse, ContactRelationshipsResponse,
-    ContactResponse, ContactUpdate, EnrollmentInput, EnrollmentResponse,
+    ContactResponse, ContactUpdate, EnrollmentResponse,
 )
 
 router = APIRouter(prefix="/contacts", tags=["contacts"])
@@ -77,7 +76,7 @@ def get_contacts(
     if enrolled:
         query = query.filter(Contact.enrollments.any())
     if currently_enrolled:
-        query = query.filter(Contact.enrollments.any(Enrollment.ended_at.is_(None)))
+        query = query.filter(Contact.current_enrollment.has())
     if manages:
         query = query.filter(
             db.query(ContactManager).filter(ContactManager.manager_id == Contact.id).exists()
@@ -146,18 +145,14 @@ def create_contact(contact_in: ContactCreate, db: Session = Depends(get_db)):
 def update_contact(contact_id: int, contact_in: ContactUpdate, db: Session = Depends(get_db)):
     """The one place a person's details change. Bookings read through the FK, so a correction reaches
     their whole history rather than only the bookings made after it. A public form can't get here.
-
-    Carries the enrollment too when present, in the same commit — the client panel saves identity and
-    rate together, and two calls could leave a renamed client on the old rate if the second failed."""
+    Enrollments are edited on their own routes."""
     db_contact = db.query(Contact).filter(Contact.id == contact_id).first()
     if not db_contact:
         raise HTTPException(status_code=404, detail="Contact not found")
-    data = contact_in.model_dump(exclude={"enrollment"})
+    data = contact_in.model_dump()
     data["email"] = _free_email(db, contact_in.email, exclude_id=contact_id)
     for key, value in data.items():
         setattr(db_contact, key, value)
-    if contact_in.enrollment is not None:
-        _upsert_enrollment(db, contact_id, contact_in.enrollment)
     db.commit()
     db.refresh(db_contact)
     return _list_row(db_contact)
@@ -165,15 +160,9 @@ def update_contact(contact_id: int, contact_in: ContactUpdate, db: Session = Dep
 
 @router.delete("/{contact_id:int}", response_model=ContactResponse)
 def delete_contact(contact_id: int, db: Session = Depends(get_db)):
-    """A booking names a payer (contact) and an attendee (contact), and can't exist without either,
-    so we refuse to delete anyone a booking still points at.
-
-    The enrollment gets no guard — it's part of the contact and goes with it. Anything that depends
-    on the enrollment still blocks the delete, since that failure rolls back the whole thing.
-
-    The delete that actually happens is a stray duplicate: repoint the bad booking's attendee first,
-    which leaves that contact unreferenced and deletable here. A client who left isn't deleted, they
-    get is_active=False on their enrollment."""
+    """Only a contact nothing points at can be deleted. In practice that's a stray duplicate: repoint
+    the bad booking's attendee first, which leaves it unreferenced. A client who left isn't deleted;
+    their enrollment gets an end date."""
     db_contact = db.query(Contact).filter(Contact.id == contact_id).first()
     if not db_contact:
         raise HTTPException(status_code=404, detail="Contact not found")
@@ -181,15 +170,14 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Cannot delete a contact with existing bookings")
     if db.query(BookingSeries).filter(or_(BookingSeries.payer_id == contact_id, BookingSeries.attendee_id == contact_id)).first():
         raise HTTPException(status_code=409, detail="Cannot delete a contact with existing series")
-    if db.query(Lesson).filter(Lesson.enrollment_id == contact_id).first():
-        raise HTTPException(status_code=409, detail="Cannot delete a contact with recorded lessons")
-    # Being enrolled is deliberately not a guard — only lessons and bookings are. Enrolled contact,
-    # no lessons or bookings:
-    #   no guard -> db deletes the enrollment and the contact
-    #   guard    -> 409, user deletes the enrollment by hand, retries, same result
-    # The guard buys a step and nothing else.
-    # Their dependents would be left with nobody to book or bill for them. The booking guards miss
-    # this: a monthly enrollment bills on a schedule, with no booking involved.
+    # Enrolled, or paying for someone's enrollment. Deleting the enrollment first runs its own rules.
+    if db.query(Enrollment).filter(or_(Enrollment.contact_id == contact_id, Enrollment.payer_id == contact_id)).first():
+        raise HTTPException(status_code=409, detail="Cannot delete a contact with enrollments")
+    if db.query(Invoice).filter(Invoice.payer_id == contact_id).first():
+        raise HTTPException(status_code=409, detail="Cannot delete a contact with invoices")
+    if db.query(InvoiceItem).filter(or_(InvoiceItem.payer_id == contact_id, InvoiceItem.attendee_id == contact_id)).first():
+        raise HTTPException(status_code=409, detail="Cannot delete a contact with charges")
+    # Their dependents would be left with nobody to book or bill for them.
     if db.query(ContactManager).filter(ContactManager.manager_id == contact_id).first():
         raise HTTPException(status_code=409, detail="Cannot delete a contact who manages others")
     # Only "someone manages them" rows can remain. Cleared explicitly so SQLite matches Postgres.
@@ -197,87 +185,3 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)):
     db.delete(db_contact)
     db.commit()
     return db_contact
-
-
-# ── enrollment ───────────────────────────────────────────────────────────────
-# A sub-resource: /contacts/{id}/enrollment names *the open stint*, which is an address that exists
-# whether or not a row does. Past stints are read through /enrollments.
-
-
-def _open_enrollment(db: Session, contact_id: int) -> Enrollment | None:
-    return (
-        db.query(Enrollment)
-        .filter(Enrollment.contact_id == contact_id, Enrollment.ended_at.is_(None))
-        .first()
-    )
-
-
-def _upsert_enrollment(db: Session, contact_id: int, enrollment_in: EnrollmentInput) -> tuple[Enrollment, bool]:
-    """Write only — no commit, so a caller can fold it into a larger transaction. Returns (row, created).
-
-    A rate change doesn't reach an existing draft invoice: its lines froze their amounts when they
-    were generated. The draft shows the old rate until it's regenerated.
-    """
-    # An amount+unit resolves to a shared Price row; many clients on the same terms share one.
-    rate_id = resolve_price(db, enrollment_in.rate, enrollment_in.rate_unit).id
-    fields = enrollment_in.model_dump(exclude={"rate", "rate_unit"}) | {"rate_id": rate_id}
-
-    db_enrollment = _open_enrollment(db, contact_id)
-    if db_enrollment is None:
-        db_enrollment = Enrollment(contact_id=contact_id, **fields)
-        db.add(db_enrollment)
-        return db_enrollment, True
-
-    for key, value in fields.items():
-        setattr(db_enrollment, key, value)
-    return db_enrollment, False
-
-
-@router.get("/{contact_id:int}/enrollments", response_model=list[EnrollmentResponse])
-def get_enrollments(contact_id: int, db: Session = Depends(get_db)):
-    """Every stint, newest first. The roster carries only the open one."""
-    if not db.query(Contact).filter(Contact.id == contact_id).first():
-        raise HTTPException(status_code=404, detail="Contact not found")
-    return (
-        db.query(Enrollment)
-        .filter(Enrollment.contact_id == contact_id)
-        .order_by(Enrollment.started_at.desc())
-        .all()
-    )
-
-
-@router.put("/{contact_id:int}/enrollment", response_model=EnrollmentResponse)
-def upsert_enrollment(
-    contact_id: int, enrollment_in: EnrollmentInput, response: Response, db: Session = Depends(get_db),
-):
-    """One call for enrolling, re-enrolling and editing — they're the same operation against the open
-    stint. 201 when there wasn't one, 200 when there was.
-
-    Closing a stint is this same PUT with `ended_at` set; the next one then creates a new row.
-    """
-    if not db.query(Contact).filter(Contact.id == contact_id).first():
-        raise HTTPException(status_code=404, detail="Contact not found")
-    db_enrollment, created = _upsert_enrollment(db, contact_id, enrollment_in)
-    if created:
-        response.status_code = 201
-    db.commit()
-    db.refresh(db_enrollment)
-    return db_enrollment
-
-
-@router.delete("/{contact_id:int}/enrollment", response_model=EnrollmentResponse)
-def delete_enrollment(contact_id: int, db: Session = Depends(get_db)):
-    """Removes the open stint. For mistakes only, a quick delete which undoes the enrollment. 
-    Someone who stopped coming gets an `ended_at` instead, which keeps the row and its terms.
-
-    The contact stays. With no enrollment their pricing just falls back to the link's. Only lessons
-    block this, since nothing else points at an enrollment."""
-    db_enrollment = _open_enrollment(db, contact_id)
-    if not db_enrollment:
-        raise HTTPException(status_code=404, detail="Contact is not currently enrolled")
-    if db.query(Lesson).filter(Lesson.enrollment_id == db_enrollment.id).first():
-        raise HTTPException(status_code=409, detail="Cannot delete an enrollment with recorded lessons")
-    response = EnrollmentResponse.model_validate(db_enrollment)
-    db.delete(db_enrollment)
-    db.commit()
-    return response

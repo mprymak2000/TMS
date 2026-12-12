@@ -1,4 +1,5 @@
 import pytest
+from datetime import UTC, datetime
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
@@ -56,10 +57,17 @@ def setup(client):
         "last_name": "Test",
         "email": "student@example.com",
     }).json()
-    enrollment = client.put(f"/contacts/{contact['id']}/enrollment", json={
-        "rate": 50,
-        "rate_unit": "per_hour",   # what Lesson's fee math assumes
-        "started_at": "2026-01-01T05:00:00Z",
+    rate = client.post("/rates/", json={
+        "name": "Hourly",
+        "amount": 50,
+        "unit": "per_hour",   # what Lesson's fee math assumes
+    }).json()
+    # The 1st of this month: the earliest date that isn't in a closed month.
+    month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    enrollment = client.post("/enrollments/", json={
+        "contact_id": contact["id"],
+        "rate_id": rate["id"],
+        "started_at": month_start.isoformat(),
     }).json()
     tutor = client.post("/tutors/", json={
         "first_name": "Tutor",

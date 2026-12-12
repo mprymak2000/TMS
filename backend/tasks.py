@@ -1,12 +1,11 @@
 import logging
 import os
 import procrastinate
-from sqlalchemy import and_
 from sqlalchemy.orm import joinedload
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 from database import SessionLocal
-from models import Booking, BookingSeries, Contact, Enrollment, Lesson, Settings
+from models import Booking, BookingSeries, Enrollment, EnrollmentRate, Lesson, Rate, Settings
 from billing import (
     InvoiceExists, calendar_payers, draft_calendar_invoice, draft_subscription_invoice,
     due_subscription_cycles, money,
@@ -140,48 +139,39 @@ def draft_lessons(timestamp: int):
             return
         tz = ZoneInfo(settings.business_timezone)
 
-        # Only bookings whose attendee has an open enrollment can produce a lesson — everyone else
-        # has no rate to bill at.
+        # Bookings that should become a lesson. Hourly enrollments only: a subscription has no hrs x rate.
         bookings = (
             db.query(Booking)
-            .join(Enrollment, and_(
-                Enrollment.contact_id == Booking.attendee_id,
-                Enrollment.ended_at.is_(None),
-            ))
-            # The join filters but doesn't populate, so preload what the loop walks — otherwise it's
-            # three lazy queries per booking.
             .options(
-                joinedload(Booking.attendee).selectinload(Contact.enrollments),
-                joinedload(Booking.tutor),
+                joinedload(Booking.covering_enrollment),  # preload the enrollment (its rates come with it)
+                joinedload(Booking.tutor),                # and the tutor, for the payout
             )
             .filter(
-                Booking.status == "confirmed",
-                Booking.start <= datetime.now(UTC),
-                ~Booking.lesson.has(),
+                Booking.status == "confirmed",          # took place
+                Booking.start <= datetime.now(UTC),     # already started
+                ~Booking.lesson.has(),                  # no lesson yet
+                Booking.covering_enrollment.has(        # attendee was enrolled at the time
+                    Enrollment.rates.any(EnrollmentRate.rate.has(Rate.unit == "per_hour"))  # at an hourly rate
+                ),
             )
             .all()
         )
 
-        created = 0
         for booking in bookings:
             hrs = (booking.end - booking.start).total_seconds() / 3600
-            enrollment = booking.attendee.current_enrollment
-            # Hourly only — invoicing bills clients, so skip rather than record hrs x a subscription.
-            if enrollment.rate is None or enrollment.rate.unit != "per_hour":
-                continue
+            enrollment = booking.covering_enrollment
             tutor = booking.tutor
-            created += 1
             db.add(Lesson(
                 booking_id=booking.id,
                 enrollment_id=enrollment.id,
                 tutor_id=booking.tutor_id,
                 date=booking.start.astimezone(tz).date(),
                 hrs=hrs,
-                fee=money(hrs) * enrollment.rate.amount,
+                fee=money(hrs) * enrollment.rate_on(booking.start).amount,  # the rate that day
                 tutor_payout=money(hrs) * tutor.pay_rate,
             ))
         db.commit()
-        logging.info(f"draft_lessons: created {created} of {len(bookings)} candidate booking(s)")
+        logging.info(f"draft_lessons: created {len(bookings)} lesson(s)")
     except Exception:
         logging.exception("draft_lessons failed")
         db.rollback()
@@ -202,7 +192,7 @@ def _automation_settings(db, job: str):
     return settings
 
 
-# Invoice jobs fan out one job per payer or stint, same as extend_all_series: one failure doesn't
+# Invoice jobs fan out one job per payer or enrollment, same as extend_all_series: one failure doesn't
 # block everyone after it, and each retries on its own. Drafts only; finalizing stays a human action.
 
 @app.periodic(cron="0 3 1 * *")
@@ -215,7 +205,7 @@ def draft_all_calendar_invoices(timestamp: int):
         if settings is None:
             return
         last_month = datetime.now(UTC) - timedelta(days=1)
-        payer_ids = calendar_payers(db, last_month, settings)
+        payer_ids = calendar_payers(db, last_month, settings, skip_invoiced=True)
         for payer_id in payer_ids:
             # ISO string: job kwargs have to be JSON.
             draft_one_calendar_invoice.defer(payer_id=payer_id, at=last_month.isoformat())
@@ -244,30 +234,31 @@ def draft_one_calendar_invoice(payer_id: int, at: str):
 @app.periodic(cron="0 3 * * *")
 @app.task
 def draft_all_subscription_invoices(timestamp: int):
-    """3am daily: one job per subscription whose last full cycle has no invoice yet."""
+    """3am daily: one job per subscription cycle that has started with no invoice yet (fee ahead,
+    last cycle's usage behind), plus final usage-only invoices for ended subscriptions."""
     db = SessionLocal()
     try:
         settings = _automation_settings(db, "draft_all_subscription_invoices")
         if settings is None:
             return
         due = due_subscription_cycles(db, settings)
-        for stint_id, start in due:
-            draft_one_subscription_invoice.defer(stint_id=stint_id, at=start.isoformat())
+        for enrollment_id, start in due:
+            draft_one_subscription_invoice.defer(enrollment_id=enrollment_id, at=start.isoformat())
         logging.info(f"draft_all_subscription_invoices: deferred {len(due)} cycle(s)")
     finally:
         db.close()
 
 
 @app.task
-def draft_one_subscription_invoice(stint_id: int, at: str):
+def draft_one_subscription_invoice(enrollment_id: int, at: str):
     """One subscription cycle's invoice. Safe to rerun: one that already exists is skipped."""
     db = SessionLocal()
     try:
         settings = db.query(Settings).filter(Settings.id == 1).first()
-        stint = db.get(Enrollment, stint_id)
-        invoice = draft_subscription_invoice(db, stint, datetime.fromisoformat(at), settings)
-        logging.info(f"draft_one_subscription_invoice: drafted {invoice.public_id} for stint {stint_id}")
+        enrollment = db.get(Enrollment, enrollment_id)
+        invoice = draft_subscription_invoice(db, enrollment, datetime.fromisoformat(at), settings)
+        logging.info(f"draft_one_subscription_invoice: drafted {invoice.public_id} for enrollment {enrollment_id}")
     except InvoiceExists:
-        logging.info(f"draft_one_subscription_invoice: stint {stint_id} already has one")
+        logging.info(f"draft_one_subscription_invoice: enrollment {enrollment_id} already has one")
     finally:
         db.close()

@@ -1,6 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, model_validator
 from datetime import date, time, datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from policy import get_cancel_action, get_reschedule_action, minutes_until
@@ -65,31 +65,50 @@ class TutorResponse(BaseModel):
     calendar_id: str | None = None
     check_calendar_conflicts: bool = False
 
+#todo: add auto grade incrementing every summer
 class ContactCreate(_Input):
     first_name: str
     last_name: str
     email: str | None = None
     phone: str | None = None
-
-
-#todo: add auto grade incrementing every summer
-class EnrollmentInput(_Input):
-    """One schema for create and update — the URL carries the contact, and PUT upserts, so there's
-    no case where the two differ."""
-    started_at: datetime
-    # Set it to close the stint. The next PUT then opens a new one, which is what re-enrolling is.
-    ended_at: datetime | None = None
-    # Required: no rate, no enrollment.
-    rate_unit: Literal["per_session", "per_hour", "per_month"]
-    rate: float = Field(ge=0)
-    payer_id: int | None = None
     grade: int | None = None
     birthday: date | None = None
 
+
+class EnrollmentCreate(_Input):
+    contact_id: int
+    # Hourly / per session: required. Subscriptions: optional; left out means now.
+    started_at: datetime | None = None
+    # Null means still enrolled. Can be in the future. Subscriptions: leave out; only cancel sets it.
+    ended_at: datetime | None = None
+    # The rate it starts on: one from the list, or a custom one for this client. Its unit can't
+    # change later: monthly to hourly is a new enrollment.
+    rate_id: int | None = None
+    custom_rate: "CustomRateCreate | None" = None
+    payer_id: int | None = None
+
     @model_validator(mode="after")
-    def validate_terms(self):
-        if self.ended_at is not None and self.ended_at < self.started_at:
-            raise ValueError("ended_at cannot be before started_at")
+    def validate_dates(self):
+        if self.started_at is not None and self.ended_at is not None and self.ended_at <= self.started_at:
+            raise ValueError("ended_at must be after started_at")
+        if (self.rate_id is None) == (self.custom_rate is None):
+            raise ValueError("Send rate_id or custom_rate, not both")
+        return self
+
+
+class EnrollmentUpdate(_Input):
+    """Dates only. A new rate is an enrollment rate row; a new unit is a new enrollment.
+    No contact_id: an enrollment never moves to another person."""
+    # Hourly / per session: required. Subscriptions: optional, and only until it begins; left out
+    # means unchanged.
+    started_at: datetime | None = None
+    # Null means still enrolled. Subscriptions: leave out; only cancel sets it.
+    ended_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_dates(self):
+        if self.started_at is not None and self.ended_at is not None and self.ended_at <= self.started_at:
+            raise ValueError("ended_at must be after started_at")
         return self
 
 
@@ -98,10 +117,8 @@ class ContactUpdate(_Input):
     last_name: str
     email: str | None = None
     phone: str | None = None
-    # Present -> upserted in the same commit as the identity fields, so the panel's one Save is
-    # atomic. Absent -> untouched. Never "delete": that stays on DELETE .../enrollment, so forgetting
-    # the field can't wipe someone's rate.
-    enrollment: EnrollmentInput | None = None
+    grade: int | None = None
+    birthday: date | None = None
 
 
 class ContactResponse(BaseModel):
@@ -112,23 +129,77 @@ class ContactResponse(BaseModel):
     last_name: str
     email: str | None = None
     phone: str | None = None
+    grade: int | None = None
+    birthday: date | None = None
     verified_at: datetime | None = None
 
 
-class PriceResponse(BaseModel):
+RateName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class RateCreate(_Input):
+    name: RateName
+    amount: float = Field(ge=0)
+    unit: Literal["per_session", "per_hour", "per_month"]
+    # Monthly only, and required for it.
+    included_minutes: int | None = Field(default=None, ge=0)
+    overage_amount: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_monthly_extras(self):
+        has_both = self.included_minutes is not None and self.overage_amount is not None
+        has_either = self.included_minutes is not None or self.overage_amount is not None
+        if self.unit == "per_month" and not has_both:
+            raise ValueError("A monthly rate needs included minutes and an overage amount")
+        if self.unit != "per_month" and has_either:
+            raise ValueError("Only monthly rates have included minutes or an overage amount")
+        return self
+
+
+class CustomRateCreate(RateCreate):
+    """A one-off rate for one client, made inside an enrollment request (Stripe's `price_data`).
+    Born archived, so it never shows in the list."""
+    name: RateName = "Custom rate"
+
+
+class RateUpdate(_Input):
+    """Name only. A rate's amounts never change: a new amount is a new rate."""
+    name: RateName
+
+
+class RateResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    name: str
     amount: float
     unit: str
+    included_minutes: int | None = None
+    overage_amount: float | None = None
     archived_at: datetime | None = None
 
 
-class PriceSupersede(_Input):
-    """The new amount. Unit carries over from the row being superseded, and
-    exclude_enrollment_ids are the clients left on the old price."""
-    amount: float = Field(ge=0)
-    exclude_enrollment_ids: list[int] | None = None
+class EnrollmentRateCreate(_Input):
+    """Move one or more enrollments to a rate from a date: one from the list, or a custom one."""
+    enrollment_ids: list[int] = Field(min_length=1)
+    rate_id: int | None = None
+    custom_rate: CustomRateCreate | None = None
+    effective_at: datetime
+
+    @model_validator(mode="after")
+    def validate_one_rate(self):
+        if (self.rate_id is None) == (self.custom_rate is None):
+            raise ValueError("Send rate_id or custom_rate, not both")
+        return self
+
+
+class EnrollmentRateResponse(BaseModel):
+    """One row: this rate, from this date."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    effective_from: datetime
+    rate: RateResponse
 
 
 class EnrollmentResponse(BaseModel):
@@ -138,13 +209,23 @@ class EnrollmentResponse(BaseModel):
     contact_id: int
     started_at: datetime
     ended_at: datetime | None = None
-    rate: PriceResponse
-    # Subscriptions only.
-    included_minutes: int | None = None
-    overage_rate: PriceResponse | None = None
     payer_id: int | None = None
-    grade: int | None = None
-    birthday: date | None = None
+    # Oldest first. Rows after the current one are scheduled changes.
+    rates: list[EnrollmentRateResponse]
+
+    @computed_field
+    @property
+    def current_rate(self) -> RateResponse:
+        """The rate today: the latest row that has started. Before the enrollment starts, the first."""
+        now = datetime.now(timezone.utc)
+        current = self.rates[0]
+        # Walk oldest to newest, keeping the last row that has started
+        for row in self.rates:
+            starts = row.effective_from if row.effective_from.tzinfo else row.effective_from.replace(tzinfo=timezone.utc)
+            if starts > now:
+                break  # this row and every later one are still ahead
+            current = row
+        return current.rate
 
 
 class ContactListResponse(ContactResponse):
@@ -402,12 +483,6 @@ _SERIES_MODES = ('blocked', 'auto', 'request')
 #     reschedule_notice_minutes: int | None = None
 
 
-def _validate_price(price, price_unit):
-    """A price with no mode says nothing — is 60 per session or per hour?"""
-    if price is not None and price_unit is None:
-        raise ValueError("price_unit is required when a price is set")
-
-
 def _validate_recurrence(count, expires_on, booker_can_set_recur_until, booker_can_set_count):
     if count is not None and expires_on is not None:
         raise ValueError("count and expires_on are mutually exclusive")
@@ -442,9 +517,8 @@ class BookingLinkCreate(_Input):
     booker_can_set_recur_until: bool = False
     booker_can_set_count: bool = False
 
-    # What a booking costs when its attendee has no rate of their own.
-    price_unit: Literal["per_session", "per_hour"] | None = None
-    price: float | None = Field(default=None, ge=0)
+    # What a booking costs when its attendee has no enrollment. Hourly or per session only.
+    rate_id: int | None = None
     # 'auto' rather than None — the columns are NOT NULL, so there's no "unset" to fall back to.
     cancel_mode: str = 'auto'
     cancel_notice_minutes: int | None = None
@@ -468,7 +542,6 @@ class BookingLinkCreate(_Input):
     @model_validator(mode="after")
     def validate_recurrence(self):
         _validate_recurrence(self.count, self.expires_on, self.booker_can_set_recur_until, self.booker_can_set_count)
-        _validate_price(self.price, self.price_unit)
         if self.cancel_mode not in _VALID_MODES:
             raise ValueError(f"cancel_mode must be one of {_VALID_MODES}")
         if self.reschedule_mode not in _VALID_MODES:
@@ -502,9 +575,8 @@ class BookingLinkUpdate(_Input):
     booker_can_set_recur_until: bool = False
     booker_can_set_count: bool = False
 
-    # What a booking costs when its attendee has no rate of their own.
-    price_unit: Literal["per_session", "per_hour"] | None = None
-    price: float | None = Field(default=None, ge=0)
+    # What a booking costs when its attendee has no enrollment. Hourly or per session only.
+    rate_id: int | None = None
     cancel_mode: str
     cancel_notice_minutes: int | None = None
     reschedule_mode: str
@@ -527,7 +599,6 @@ class BookingLinkUpdate(_Input):
     @model_validator(mode="after")
     def validate_recurrence(self):
         _validate_recurrence(self.count, self.expires_on, self.booker_can_set_recur_until, self.booker_can_set_count)
-        _validate_price(self.price, self.price_unit)
         if self.cancel_mode not in _VALID_MODES:
             raise ValueError(f"cancel_mode must be one of {_VALID_MODES}")
         if self.reschedule_mode not in _VALID_MODES:
@@ -563,9 +634,8 @@ class BookingLinkResponse(BaseModel):
     expires_on: date | None = None
     booker_can_set_recur_until: bool
 
-    # Flattened off the Price row so the wire format stays amount+unit.
-    price_id: int | None = None
-    price_row: PriceResponse | None = Field(default=None, validation_alias="price", exclude=True)
+    rate_id: int | None = None
+    rate: RateResponse | None = None
     cancel_mode: str
     cancel_notice_minutes: int | None = None
     reschedule_mode: str
@@ -584,16 +654,6 @@ class BookingLinkResponse(BaseModel):
     only_show_first_slot: bool | None = None
 
     availability: list[BookingLinkAvailabilityResponse] = []
-
-    @computed_field
-    @property
-    def price(self) -> float | None:
-        return self.price_row.amount if self.price_row else None
-
-    @computed_field
-    @property
-    def price_unit(self) -> str | None:
-        return self.price_row.unit if self.price_row else None
 
 
 _VALID_REQUEST_TYPES = ('cancel_occurrence', 'reschedule_occurrence', 'cancel_series', 'reschedule_series')
@@ -935,15 +995,23 @@ class BookingSeriesOccurrencesResponse(BaseModel):
     next_cursor: str | None
 
 class CalendarInvoicesCreate(_Input):
-    """Draft the calendar invoices for one month. Every payer with something to bill, unless
-    payer_ids narrows it."""
-    # Any moment in the month; the month is worked out in business time. Mid-month is safest.
-    month: datetime
+    """Draft the calendar invoices for one cycle (the 1st to the end of a month). Every payer with
+    something to bill, unless payer_ids narrows it. Also works on a cycle whose invoice was voided."""
+    # Any moment in the cycle; worked out in business time. Mid-month is safest.
+    cycle: datetime
     payer_ids: list[int] | None = None
 
 
-class InvoiceCreate(_Input):
-    """An ad-hoc invoice for one payer: the bookings (refs) and charges the admin picked."""
+class SubscriptionInvoiceCreate(_Input):
+    """Draft one subscription cycle's invoice by hand. Same as the daily job, but also works on a
+    cycle whose invoice was voided."""
+    enrollment_id: int
+    # Any moment in the cycle; the cycle is worked out from the enrollment's start.
+    cycle: datetime
+
+
+class AdHocInvoiceCreate(_Input):
+    """An ad-hoc invoice for one payer: no cycle, just the sessions (refs) and invoice items picked."""
     payer_id: int
     booking_ids: list[str] = []
     item_ids: list[int] = []
@@ -1000,7 +1068,9 @@ class InvoiceResponse(BaseModel):
 
     id: str = Field(validation_alias="public_id")
     payer_id: int
+    # As billed once finalized; live while a draft.
     payer_name: str
+    payer_email: str | None = None
     # Set on subscription invoices only.
     subscription_enrollment_id: int | None = None
     # UTC, half-open [start, end). Null on ad-hoc invoices.
@@ -1066,6 +1136,8 @@ class InvoiceItemInput(_Input):
     description: str
     # Negative for a credit, so no ge=0 here.
     amount: float
+    # Its date, UTC. Omit for now. Picks the period that bills it.
+    issued_at: datetime | None = None
 
 
 class InvoiceItemResponse(BaseModel):
@@ -1076,4 +1148,5 @@ class InvoiceItemResponse(BaseModel):
     attendee_id: int | None = None
     description: str
     amount: float
+    issued_at: datetime
     created: datetime

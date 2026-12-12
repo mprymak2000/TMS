@@ -25,22 +25,37 @@ conn = psycopg2.connect(DB_URL)
 cur = conn.cursor()
 cur.execute("""
     TRUNCATE TABLE
-        invoice_lines, invoices,
+        invoice_lines, invoices, invoice_items,
         booking_requests, bookings, booking_series,
         lessons, booking_link_availability, schedule_days,
         schedules, booking_links, booking_types,
-        contact_managers, enrollments, contacts, tutors
+        contact_managers, enrollment_rates, enrollments, rates, contacts, tutors
     RESTART IDENTITY CASCADE;
 """)
 conn.commit()
 print("All tables cleared.")
-cur.close()
-conn.close()
 
 # Settings (business_timezone) only gets created via GET /settings/'s get-or-create
 # logic — nothing else creates this singleton row automatically.
 requests.get(f"{API}/settings/")
 
+UNIT_WORDS = {"per_session": "a session", "per_hour": "an hour"}
+rate_ids = {}
+
+
+def rate_id(amount, unit):
+    """One named rate per amount and unit, shared by enrollments and links."""
+    if (amount, unit) not in rate_ids:
+        r = requests.post(f"{API}/rates/", json={"name": f"${amount} {UNIT_WORDS[unit]}", "amount": amount, "unit": unit})
+        r.raise_for_status()
+        rate_ids[(amount, unit)] = r.json()["id"]
+    return rate_ids[(amount, unit)]
+
+
+# Contacts through the API. Enrollments go in with SQL: their start dates are historical, and the
+# API refuses anything before this month (closed billing periods). This is a data migration.
+contact_ids = {}     # first name -> contact id, for bookings
+enrollment_ids = {}  # first name -> enrollment id, for lessons
 for s in students:
     contact = requests.post(f"{API}/contacts/", json={
         "first_name": s["first_name"],
@@ -48,13 +63,17 @@ for s in students:
         "email": s["email"],
         "phone": s["phone"],
     }).json()
-    # PUT, not POST: an enrollment's id is the contact's, so the URL names it before it exists.
-    r = requests.put(f"{API}/contacts/{contact['id']}/enrollment", json={
-        "rate": s["rate"],
-        "rate_unit": s["rate_unit"],
-        "started_at": s["started_at"],
-    })
-    print(r.status_code, s["first_name"], s["last_name"])
+    cur.execute("INSERT INTO enrollments (contact_id, started_at) VALUES (%s, %s) RETURNING id",
+                (contact["id"], s["started_at"]))
+    enrollment_id = cur.fetchone()[0]
+    cur.execute("INSERT INTO enrollment_rates (enrollment_id, effective_from, rate_id) VALUES (%s, %s, %s)",
+                (enrollment_id, s["started_at"], rate_id(s["rate"], s["rate_unit"])))
+    contact_ids[s["first_name"]] = contact["id"]
+    enrollment_ids[s["first_name"]] = enrollment_id
+    print("enrolled", s["first_name"], s["last_name"])
+conn.commit()
+cur.close()
+conn.close()
 
 print("\nAll enrollments created\n")
 
@@ -64,7 +83,6 @@ for t in tutors:
 
 print("\nAll tutors created\n")
 
-students_response = requests.get(f"{API}/contacts/?enrolled=true").json()["items"]
 tutors_response = requests.get(f"{API}/tutors").json()
 
 weekday_days = [
@@ -96,8 +114,7 @@ booking_link_recurring = requests.post(f"{API}/booking_links", json={
     "description": "Recurring — books a weekly repeating slot (same tutor, day, and time every week) rather than a single date. Cancellations and reschedules are approved automatically if requested at least 24 hours before the session; requests inside that 24-hour window are held for manual approval instead.",
     "duration_minutes": 90,
     "recurring": True,
-    "price": 100,
-    "price_unit": "per_session",
+    "rate_id": rate_id(100, "per_session"),
     "cancel_mode": "auto_window_request",
     "cancel_notice_minutes": 1440,
     "reschedule_mode": "auto_window_request",
@@ -111,8 +128,7 @@ booking_link_standalone = requests.post(f"{API}/booking_links", json={
     "description": "Standalone — a single one-off session, not part of a recurring weekly series. Same 24-hour cancellation/reschedule policy as the recurring option: auto-approved outside the 24-hour window, held for manual approval if requested closer to the session.",
     "duration_minutes": 60,
     "recurring": False,
-    "price": 80,
-    "price_unit": "per_session",
+    "rate_id": rate_id(80, "per_session"),
     "cancel_mode": "auto_window_request",
     "cancel_notice_minutes": 1440,
     "reschedule_mode": "auto_window_request",
@@ -126,10 +142,9 @@ print(f"Event type created: {booking_link_standalone['slug']} (id={booking_link_
 # Python -> xlsx -> Python round trip. The real initialize_database.py still imports
 # actual historical lessons from a real xlsx, since that's a genuine one-time data
 # migration need, not something worth mirroring in a demo template).
-jane = next(c for c in students_response if c["first_name"] == "Jane")
-john = next(c for c in students_response if c["first_name"] == "John")
-# One id serves both: an enrollment's id IS the contact's, so it works for Lesson and Booking alike.
-jane_id, john_id = jane["id"], john["id"]
+# Lessons point at the enrollment, bookings at the contact.
+jane_id, john_id = enrollment_ids["Jane"], enrollment_ids["John"]
+jane_contact, john_contact = contact_ids["Jane"], contact_ids["John"]
 tutor_id = tutors_response[0]["id"]
 
 lesson_students = [
@@ -202,15 +217,16 @@ conn = psycopg2.connect(DB_URL)
 cur = conn.cursor()
 
 
-def insert_standalone_booking(event_date, start_time, end_time, booking_link_id, contact_id, google_event_id):
-    """payer and attendee are the same contact here — these demo clients book for themselves."""
+def insert_standalone_booking(event_date, start_time, end_time, booking_link, contact_id, google_event_id):
+    """payer and attendee are the same contact here — these demo clients book for themselves.
+    rate_id is the link's, copied the way create_booking does."""
     cur.execute("""
         INSERT INTO bookings (
-            public_id, tutor_id, booking_link_id, start, "end", timezone, google_event_id, status,
+            public_id, tutor_id, booking_link_id, rate_id, start, "end", timezone, google_event_id, status,
             is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
     """, (
-        str(uuid4()), tutor_id, booking_link_id,
+        str(uuid4()), tutor_id, booking_link["id"], booking_link["rate_id"],
         to_utc(event_date, start_time), to_utc(event_date, end_time), "America/New_York",
         google_event_id, contact_id, contact_id,
     ))
@@ -219,22 +235,22 @@ def insert_standalone_booking(event_date, start_time, end_time, booking_link_id,
 # A few ordinary standalone bookings, spread across different days/times.
 insert_standalone_booking(
     next_weekday(1), "16:00", "17:00",  # next Tuesday
-    booking_link_standalone["id"], jane_contact,
+    booking_link_standalone, jane_contact,
     "demo-standalone-fake-event-id-1",
 )
 insert_standalone_booking(
     next_weekday(4), "11:00", "12:00",  # next Friday
-    booking_link_standalone["id"], jane_contact,
+    booking_link_standalone, jane_contact,
     "demo-standalone-fake-event-id-2",
 )
 insert_standalone_booking(
     next_weekday(4), "15:00", "16:00",  # next Friday
-    booking_link_standalone["id"], john_contact,
+    booking_link_standalone, john_contact,
     "demo-standalone-fake-event-id-3",
 )
 insert_standalone_booking(
     date.today() - timedelta(days=14), "13:00", "14:00",  # two weeks ago — exercises the "Past" view
-    booking_link_standalone["id"], jane_contact,
+    booking_link_standalone, jane_contact,
     "demo-standalone-fake-event-id-4",
 )
 
@@ -245,7 +261,7 @@ insert_standalone_booking(
 conflict_date = next_weekday(3)  # next Thursday
 insert_standalone_booking(
     conflict_date, "10:30", "22:00",
-    booking_link_standalone["id"], john_contact,
+    booking_link_standalone, john_contact,
     "demo-fully-booked-day-fake-event-id",
 )
 
@@ -257,12 +273,13 @@ series_until = series_start + timedelta(weeks=7)
 series_public_id = str(uuid4())
 cur.execute("""
     INSERT INTO booking_series (
-        public_id, tutor_id, booking_link_id, dtstart, dtend, freq, interval, until, google_event_id,
+        public_id, tutor_id, booking_link_id, rate_id, dtstart, dtend, freq, interval, until, google_event_id,
         sms_opt_in, payer_id, attendee_id
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, false, %s, %s)
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false, %s, %s)
     RETURNING id
 """, (
-    series_public_id, tutor_id, booking_link_recurring["id"], series_dtstart, series_dtend,
+    series_public_id, tutor_id, booking_link_recurring["id"], booking_link_recurring["rate_id"],
+    series_dtstart, series_dtend,
     "WEEKLY", 1, series_until,
     "demo-series-fake-event-id",
     john_contact, john_contact,
@@ -277,12 +294,12 @@ for week in range(8):
     occ_start = to_utc(occ_date, "17:00")
     cur.execute("""
         INSERT INTO bookings (
-            public_id, series_id, tutor_id, booking_link_id, start, "end", timezone, google_event_id, status,
-            is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+            public_id, series_id, tutor_id, booking_link_id, rate_id, start, "end", timezone, google_event_id,
+            status, is_no_show, sms_opt_in, payer_id, attendee_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
     """, (
         f"{series_public_id}:{int(occ_start.timestamp())}",
-        series_id, tutor_id, booking_link_recurring["id"],
+        series_id, tutor_id, booking_link_recurring["id"], booking_link_recurring["rate_id"],
         occ_start, to_utc(occ_date, "18:30"), "America/New_York",
         "demo-series-fake-event-id",
         john_contact, john_contact,

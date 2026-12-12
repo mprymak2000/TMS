@@ -1,14 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from database import get_db
+from database import get_db, get_settings
 from billing import money
-from models import Enrollment, Lesson, Tutor
+from models import Enrollment, Lesson, Settings, Tutor
 from schemas import LessonCreate, LessonUpdate, LessonResponse
 from pydantic import BaseModel
 from openpyxl import load_workbook
 from openpyxl.worksheet.table import Table
-from datetime import date as date_type
+from datetime import date as date_type, datetime, time
+from zoneinfo import ZoneInfo
 import io
 
 router = APIRouter(prefix="/lessons", tags=["lessons"])
@@ -87,19 +88,19 @@ def get_lesson(lesson_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Lesson not found")
     return lesson
 
-def handle_fee_and_payout(new_lesson: Lesson, lesson_in: LessonCreate | LessonUpdate, db_enrollment: Enrollment, db_tutor: Tutor):
+def handle_fee_and_payout(new_lesson: Lesson, lesson_in: LessonCreate | LessonUpdate, db_enrollment: Enrollment, db_tutor: Tutor, tz: ZoneInfo):
+    # The rate on the lesson's day: start of that day, business time
+    rate = db_enrollment.rate_on(datetime.combine(new_lesson.date, time.min, tzinfo=tz))
+
     # override fee if provided
     if lesson_in.fee_override is not None:
         new_lesson.fee = lesson_in.fee_override
         new_lesson.is_fee_overridden = True
     # or calculate it based on normal rate and hours if not
     else:
-        # The rate is a Price row and may be absent. Still assumes hourly: a per_month client's fee
-        # comes out as hrs x their monthly fee, which is nonsense. Invoicing bills clients now; use
-        # fee_override here. See the todo in schemas.py.
-        if db_enrollment.rate is None:
-            raise HTTPException(status_code=400, detail="Client has no rate set — set one, or pass fee_override")
-        new_lesson.fee = money(lesson_in.hrs or 0) * db_enrollment.rate.amount
+        # Still assumes hourly: a per_month client's fee comes out as hrs x their monthly fee, which
+        # is nonsense. Invoicing bills clients now; use fee_override here. See the todo in schemas.py.
+        new_lesson.fee = money(lesson_in.hrs or 0) * rate.amount
         new_lesson.is_fee_overridden = False
 
     # Tutor payout logic:
@@ -111,17 +112,17 @@ def handle_fee_and_payout(new_lesson: Lesson, lesson_in: LessonCreate | LessonUp
         new_lesson.tutor_payout = lesson_in.tutor_pay_override
         new_lesson.is_tutor_payout_overridden = True
     elif lesson_in.hrs == 0 and lesson_in.fee_override is not None:
-        # The proportional cut needs a rate to be proportional to. Null or zero, and there isn't one.
-        if db_enrollment.rate is None or not db_enrollment.rate.amount:
-            raise HTTPException(status_code=400, detail="Client has no rate set — pass tutor_pay_override")
-        new_lesson.tutor_payout = money(lesson_in.fee_override) * (db_tutor.pay_rate / db_enrollment.rate.amount)
+        # The proportional cut needs a rate to be proportional to. Zero, and there isn't one.
+        if not rate.amount:
+            raise HTTPException(status_code=400, detail="Client's rate is $0 — pass tutor_pay_override")
+        new_lesson.tutor_payout = money(lesson_in.fee_override) * (db_tutor.pay_rate / rate.amount)
         new_lesson.is_tutor_payout_overridden = False
     else:
         new_lesson.tutor_payout = money(lesson_in.hrs or 0) * db_tutor.pay_rate
         new_lesson.is_tutor_payout_overridden = False
 
 @router.post("/", response_model=LessonResponse, status_code=201)
-def create_lesson(lesson_in: LessonCreate, db: Session = Depends(get_db)):
+def create_lesson(lesson_in: LessonCreate, db: Session = Depends(get_db), settings: Settings = Depends(get_settings)):
     db_enrollment = db.query(Enrollment).filter(Enrollment.id == lesson_in.enrollment_id).first()
     db_tutor = db.query(Tutor).filter(Tutor.id == lesson_in.tutor_id).first()
 
@@ -131,7 +132,7 @@ def create_lesson(lesson_in: LessonCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Tutor not found")
 
     new_lesson = Lesson(**lesson_in.model_dump(exclude={"fee_override", "tutor_pay_override"}))
-    handle_fee_and_payout(new_lesson, lesson_in, db_enrollment, db_tutor)
+    handle_fee_and_payout(new_lesson, lesson_in, db_enrollment, db_tutor, ZoneInfo(settings.business_timezone))
 
     db.add(new_lesson)
     db.commit()
@@ -140,7 +141,8 @@ def create_lesson(lesson_in: LessonCreate, db: Session = Depends(get_db)):
 
 
 @router.post("/bulk_create", response_model=list[LessonResponse], status_code=201)
-def bulk_create_lessons(lessons_in: list[LessonCreate], db: Session = Depends(get_db)):
+def bulk_create_lessons(lessons_in: list[LessonCreate], db: Session = Depends(get_db), settings: Settings = Depends(get_settings)):
+    tz = ZoneInfo(settings.business_timezone)
     # 2 queries, as opposed to looping per lesson and querying for enrollment and tutor each time
     enrollment_ids = {lesson.enrollment_id for lesson in lessons_in}
     tutor_ids = {lesson.tutor_id for lesson in lessons_in}
@@ -157,7 +159,7 @@ def bulk_create_lessons(lessons_in: list[LessonCreate], db: Session = Depends(ge
         db_enrollment = enrollments[lesson_in.enrollment_id]
         db_tutor = tutors[lesson_in.tutor_id]
         new_lesson = Lesson(**lesson_in.model_dump(exclude={"fee_override", "tutor_pay_override"}))
-        handle_fee_and_payout(new_lesson, lesson_in, db_enrollment, db_tutor)
+        handle_fee_and_payout(new_lesson, lesson_in, db_enrollment, db_tutor, tz)
         new_lessons.append(new_lesson)
     
     db.add_all(new_lessons)
@@ -168,7 +170,7 @@ def bulk_create_lessons(lessons_in: list[LessonCreate], db: Session = Depends(ge
     
     
 @router.put("/{lesson_id:int}", response_model=LessonResponse)
-def update_lesson(lesson_id: int, lesson_in: LessonUpdate, db: Session = Depends(get_db)):
+def update_lesson(lesson_id: int, lesson_in: LessonUpdate, db: Session = Depends(get_db), settings: Settings = Depends(get_settings)):
     db_lesson = db.query(Lesson).filter(Lesson.id == lesson_id).first()
     if not db_lesson:
         raise HTTPException(status_code=404, detail="Lesson not found")
@@ -180,7 +182,7 @@ def update_lesson(lesson_id: int, lesson_in: LessonUpdate, db: Session = Depends
     for key, value in lesson_in.model_dump(exclude={"fee_override", "tutor_pay_override"}).items():
         setattr(db_lesson, key, value)
 
-    handle_fee_and_payout(db_lesson, lesson_in, db_enrollment, db_tutor)
+    handle_fee_and_payout(db_lesson, lesson_in, db_enrollment, db_tutor, ZoneInfo(settings.business_timezone))
 
     db.commit()
     db.refresh(db_lesson)

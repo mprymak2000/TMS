@@ -11,10 +11,11 @@ router = APIRouter(prefix="/invoice-items", tags=["invoice-items"])
 
 @router.post("/", response_model=InvoiceItemResponse, status_code=201)
 def create_item(body: InvoiceItemInput, db: Session = Depends(get_db)):
-    """A charge with nothing to hang off — materials, a goodwill credit. With an attendee it lands on
-    their next invoice (subscription if they're on one, else calendar); without one, on the payer's
-    next invoice of either kind."""
-    item = InvoiceItem(**body.model_dump())
+    """A charge with nothing to hang off — materials, a goodwill credit. Billed by the draft for the
+    period its `issued_at` falls in: the attendee's subscription cycle if they're on one then, else
+    the payer's calendar month. No attendee: whichever of the payer's period drafts covering that
+    date runs first."""
+    item = InvoiceItem(**body.model_dump(exclude_none=True))  # no issued_at → server default (now)
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -33,17 +34,20 @@ def list_items(
         query = query.filter(InvoiceItem.payer_id == payer_id)
     if billable:
         query = query.filter(billable_item())
-    return query.order_by(InvoiceItem.created.desc()).all()
+    return query.order_by(InvoiceItem.issued_at.desc()).all()
 
 
 @router.delete("/{item_id}", response_model=InvoiceItemResponse)
 def delete_item(item_id: int, db: Session = Depends(get_db)):
-    """Unbilled only — once a line points at it, it's that invoice's history."""
+    """Refused only while it's on a finalized invoice. 
+    On an invoice draft, the line loses its pointer (ondelete set null) and it's flagged as gone (same as a deleted session).
+    Voided invoices aren't real billing activity, items/sessions are released, so it doesn't block this delete
+    """
     item = db.query(InvoiceItem).filter(InvoiceItem.id == item_id).first()
     if item is None:
         raise HTTPException(status_code=404, detail="Item not found")
-    if item.invoice_line is not None:
-        raise HTTPException(status_code=409, detail="Already on an invoice")
+    if item.invoice_line is not None and item.invoice_line.invoice.status == "finalized":
+        raise HTTPException(status_code=409, detail="On a finalized invoice. Void it first")
     response = InvoiceItemResponse.model_validate(item)
     db.delete(item)
     db.commit()

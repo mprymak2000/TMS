@@ -3,22 +3,26 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
-from billing import InvoiceExists, calendar_payers, draft_calendar_invoice, money, retotal, set_invoice_lines
+from billing import (
+    InvoiceExists, calendar_payers, draft_calendar_invoice, draft_subscription_invoice, money, retotal,
+    set_invoice_lines,
+)
 from booking_utils import resolve_ref
 from database import get_db, get_settings
-from models import Invoice, InvoiceLine
+from models import Enrollment, Invoice, InvoiceLine
 from schemas import (
-    InvoiceCreate, CalendarInvoicesCreate, InvoiceLineAdjustmentInput, InvoicePagedResponse,
+    AdHocInvoiceCreate, CalendarInvoicesCreate, InvoiceLineAdjustmentInput, InvoicePagedResponse,
     InvoicePaymentUpdate, InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate,
+    SubscriptionInvoiceCreate,
 )
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
 
-# draft -> finalized, and anything can be voided. No going back: a finalized invoice is a record of
-# what the client was told, so a mistake is voided and reissued rather than edited back. Payment
-# isn't a status transition — see update_payment.
+# draft -> finalized -> void. No going back: a finalized invoice is a record of what the client was
+# told, so a mistake is voided and the period drafted again. Payment isn't a status transition — see
+# update_payment.
 _NEXT_STATUS = {
-    "draft": {"finalized", "void"},
+    "draft": {"finalized"},  # a draft was never issued: delete it, don't void it
     "finalized": {"void"},
     "void": set(),
 }
@@ -26,7 +30,7 @@ _NEXT_STATUS = {
 
 def _editable_invoice(public_id: str, db: Session) -> Invoice:
     """Drafts only. Once finalised, the lines are what the client was told they owe, so a mistake is
-    voided and reissued rather than edited underneath them."""
+    voided and drafted again rather than edited underneath them."""
     invoice = db.query(Invoice).filter(Invoice.public_id == public_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -103,18 +107,19 @@ def draft_calendar_invoices(
     db: Session = Depends(get_db),
     settings=Depends(get_settings),
 ):
-    """Draft the calendar invoices for the month around `month`, the same as the monthly job.
-    payer_ids narrows to a specific set; omitted, everyone with something to bill that month.
-    A payer who already has one is skipped. One commit each, so one bad payer doesn't roll back
-    the rest."""
+    """Draft the calendar invoices for the cycle around `cycle`, the same as the monthly job. Unlike
+    the job, it works on a cycle whose invoice was voided.
+    payer_ids narrows to a specific set; omitted, everyone with something to bill that cycle.
+    A payer who already has a live one is skipped. One commit each, so one bad payer doesn't roll
+    back the rest."""
     payer_ids = body.payer_ids
     if payer_ids is None:
-        payer_ids = calendar_payers(db, body.month, settings)
+        payer_ids = calendar_payers(db, body.cycle, settings)
 
     invoices = []
     for payer_id in payer_ids:
         try:
-            invoice = draft_calendar_invoice(db, payer_id, body.month, settings)
+            invoice = draft_calendar_invoice(db, payer_id, body.cycle, settings)
         except InvoiceExists:
             continue
         if invoice is not None:
@@ -122,9 +127,30 @@ def draft_calendar_invoices(
     return invoices
 
 
+@router.post("/subscription", response_model=InvoiceResponse, status_code=201)
+def draft_subscription(
+    body: SubscriptionInvoiceCreate,
+    db: Session = Depends(get_db),
+    settings=Depends(get_settings),
+):
+    """Draft one subscription cycle's invoice by hand, the same as the daily job. Unlike the job,
+    it works on a cycle whose invoice was voided. A live invoice for the cycle is a 409."""
+    enrollment = db.get(Enrollment, body.enrollment_id)
+    if enrollment is None:
+        raise HTTPException(status_code=404, detail="Enrollment not found")
+    if enrollment.unit != "per_month":
+        raise HTTPException(status_code=409, detail="Only a subscription has cycles to draft")
+    try:
+        return draft_subscription_invoice(db, enrollment, body.cycle, settings)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except InvoiceExists:
+        raise HTTPException(status_code=409, detail="This cycle already has an invoice")
+
+
 @router.post("/", response_model=InvoiceResponse, status_code=201)
-def create(
-    body: InvoiceCreate,
+def create_ad_hoc(
+    body: AdHocInvoiceCreate,
     db: Session = Depends(get_db),
     settings=Depends(get_settings),
 ):
@@ -162,6 +188,15 @@ def update_status(public_id: str, body: InvoiceStatusUpdate, db: Session = Depen
         now = datetime.now(UTC)
         invoice.sent_at = now
         invoice.number = _allocate_invoice_number(db, now.year)
+        # Copy the payer as billed, so a rename never changes an issued invoice
+        invoice.billed_to_name = f"{invoice.payer.first_name} {invoice.payer.last_name}"
+        invoice.billed_to_email = invoice.payer.email
+    if body.status == "void":
+        # Release the lines so their sources can be billed again
+        for line in invoice.lines:
+            line.booking_id = None
+            line.invoice_item_id = None
+            line.enrollment_id = None
     db.commit()
     db.refresh(invoice)
     return invoice
