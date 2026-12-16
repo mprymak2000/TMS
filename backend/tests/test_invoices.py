@@ -5,6 +5,7 @@ is past-only, so sessions sit in last month.
 
 The old design's tests (prices, /generate, stints) were removed; the plan's Phase 7 list has what to
 rewrite here (pricing, routing, adjustments, numbering, picker)."""
+import threading
 from datetime import UTC, datetime, time, timedelta
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -12,7 +13,7 @@ from uuid import uuid4
 import pytest
 from dateutil.relativedelta import relativedelta
 
-from billing import calendar_payers, due_subscription_cycles
+from billing import calendar_payers, draft_diff, due_subscription_cycles
 from conftest import TestingSessionLocal
 from models import (
     Booking, BookingLink, BookingLinkAvailability, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine,
@@ -273,9 +274,8 @@ def test_cancel_by_state(client, link, tutor, payer, status, code):
 def test_reschedule_by_state(client, link, tutor, payer, status, code):
     booking = _booking(link, tutor, payer)
     _in_state(client, status)
-    later = (NOW + timedelta(days=3)).replace(hour=10, minute=0, second=0, tzinfo=None)
-    body = {"tutor_id": tutor["id"], "start": later.isoformat(),
-            "end": (later + timedelta(hours=1)).isoformat(), "timezone": "UTC"}
+    later = (NOW + timedelta(days=3)).replace(hour=10, minute=0, second=0)
+    body = {"tutor_id": tutor["id"], "start": later.isoformat(), "end": (later + timedelta(hours=1)).isoformat()}
     calendar = MagicMock()  # stands in for the Google Calendar sync the route does
     calendar.events().insert().execute.return_value = {"id": "evt-new"}
     with patch("routers.bookings.get_calendar_service", return_value=calendar):
@@ -321,6 +321,307 @@ def test_a_contact_with_any_invoice_cannot_be_deleted(client, payer, status):
     if status == "void":
         client.delete(f"/invoice-items/{item_id}")  # leave only the invoice pointing at them
     assert client.delete(f"/contacts/{payer['id']}").status_code == 409
+
+
+# --- finalize versus an edit at the same moment ---
+
+def _in_thread(call):
+    """Run a request in another thread; returns the thread and a dict that gets the response."""
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(response=call()))
+    thread.start()
+    return thread, result
+
+
+def test_an_edit_waits_for_finalize_then_is_refused(client, link, tutor, payer):
+    """Finalize goes first: an edit arriving mid-finalize waits for its lock, then sees finalized."""
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+
+    # Finalize's transaction, held open: the session's row locked, the invoice marked finalized
+    finalize = TestingSessionLocal()
+    finalize.query(Booking).filter(Booking.id == booking["id"]).with_for_update().one()
+    finalize.query(Invoice).filter(Invoice.public_id == invoice["id"]).update({"status": "finalized"})
+
+    thread, result = _in_thread(lambda: client.put(f"/bookings/{booking['public_id']}", json=_put_body(link)))
+    thread.join(timeout=1)
+    assert thread.is_alive()  # blocked on the lock, not checking a stale status
+
+    finalize.commit()
+    finalize.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 409
+
+
+def test_finalize_waits_for_an_edit_then_refuses(client, link, tutor, payer):
+    """The edit goes first: finalize waits for its lock, then its diff sees the change."""
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+
+    # The edit's transaction, held open: the session's row locked and its charge changed
+    edit = TestingSessionLocal()
+    row = edit.query(Booking).filter(Booking.id == booking["id"]).with_for_update().one()
+    row.charge = 50
+    edit.flush()
+
+    thread, result = _in_thread(lambda: _set_status(client, invoice, "finalized"))
+    thread.join(timeout=1)
+    assert thread.is_alive()  # blocked on the lock
+
+    edit.commit()
+    edit.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 409  # out of date: refresh first
+
+
+def test_finalize_waits_for_an_item_delete(client, payer):
+    """Same for invoice items: finalize waits on the item's lock, then sees it gone."""
+    item_id = _item(payer, LAST_MONTH)
+    _item(payer, LAST_MONTH)
+    invoice = _draft_month(client)[0]
+
+    delete = TestingSessionLocal()
+    delete.query(InvoiceItem).filter(InvoiceItem.id == item_id).with_for_update().one()
+    delete.query(InvoiceItem).filter(InvoiceItem.id == item_id).delete()
+
+    thread, result = _in_thread(lambda: _set_status(client, invoice, "finalized"))
+    thread.join(timeout=1)
+    assert thread.is_alive()
+
+    delete.commit()
+    delete.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 409
+
+
+# --- the draft diff ---
+
+def _diff(invoice):
+    """(changed, gone, new) counts for a draft."""
+    with TestingSessionLocal() as db:
+        row = db.query(Invoice).filter(Invoice.public_id == invoice["id"]).one()
+        diff = draft_diff(db, row, db.get(Settings, 1))
+        return len(diff.changed), len(diff.gone), len(diff.new)
+
+
+def _move(booking, start):
+    """An admin moving a session in place (direct edit isn't built yet)."""
+    with TestingSessionLocal() as db:
+        row = db.get(Booking, booking["id"])
+        row.start, row.end = start, start + timedelta(hours=1)
+        db.commit()
+
+
+def test_a_fresh_draft_is_clean(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    _item(payer, LAST_MONTH)
+    assert _diff(_draft_month(client)[0]) == (0, 0, 0)
+
+
+def test_a_moved_session_is_changed(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _move(booking, LAST_MONTH + timedelta(days=1))
+    assert _diff(invoice) == (1, 0, 0)
+
+
+def test_a_new_charge_is_changed(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    client.put(f"/bookings/{booking['public_id']}", json={**_put_body(link), "charge": 50})
+    assert _diff(invoice) == (1, 0, 0)
+
+
+def test_a_deleted_session_is_gone(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    client.delete(f"/bookings/{booking['public_id']}/permanent")
+    assert _diff(invoice) == (0, 1, 0)
+
+
+def test_a_cancelled_session_is_gone(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    with patch("routers.bookings.get_calendar_service", return_value=MagicMock()):
+        client.delete(f"/bookings/{booking['public_id']}")
+    assert _diff(invoice) == (0, 1, 0)
+
+
+def test_a_session_moved_out_of_the_month_is_gone(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _move(booking, MONTH_START + timedelta(hours=1))
+    assert _diff(invoice) == (0, 1, 0)
+
+
+def test_a_late_session_and_item_are_new(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))
+    _item(payer, LAST_MONTH)
+    assert _diff(invoice) == (0, 0, 2)
+
+
+def test_an_ad_hoc_invoice_has_nothing_new(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]}).json()
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))
+    _move(booking, LAST_MONTH + timedelta(days=1))
+    assert _diff(invoice) == (1, 0, 0)
+
+
+def test_get_returns_the_diff_for_a_draft(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    line_id = invoice["lines"][0]["id"]
+    client.put(f"/invoices/{invoice['id']}/lines/{line_id}", json={"adjustment_amount": -5})
+    client.put(f"/bookings/{booking['public_id']}", json={**_put_body(link), "charge": 50})
+    diff = client.get(f"/invoices/{invoice['id']}").json()["diff"]
+    assert diff["is_clean"] is False
+    change = diff["changed"][0]
+    assert (change["line_id"], change["was"]["amount"], change["now"]["amount"]) == (line_id, 80.0, 50.0)
+    assert change["drops_adjustment"] is True
+
+
+def test_an_issued_invoice_has_no_diff(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    invoice = _finalized(client)
+    assert client.get(f"/invoices/{invoice['id']}").json()["diff"] is None
+
+
+def test_refresh_applies_the_whole_diff(client, link, tutor, payer):
+    changed = _booking(link, tutor, payer)
+    gone = _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))
+    invoice = _draft_month(client)[0]
+    client.put(f"/bookings/{changed['public_id']}", json={**_put_body(link), "charge": 50})
+    client.delete(f"/bookings/{gone['public_id']}/permanent")
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))  # new
+
+    response = client.post(f"/invoices/{invoice['id']}/refresh")
+    assert response.status_code == 200
+    body = response.json()
+    applied = body["applied"]
+    assert (len(applied["changed"]), len(applied["gone"]), len(applied["new"])) == (1, 1, 1)
+    assert sorted(line["amount"] for line in body["invoice"]["lines"]) == [50.0, 80.0]
+    assert body["invoice"]["total"] == 130.0
+    assert _diff(invoice) == (0, 0, 0)
+
+
+def test_refresh_drops_a_changed_lines_adjustment(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    line_id = invoice["lines"][0]["id"]
+    client.put(f"/invoices/{invoice['id']}/lines/{line_id}", json={"adjustment_amount": -5})
+    client.put(f"/bookings/{booking['public_id']}", json={**_put_body(link), "charge": 50})
+    line = client.post(f"/invoices/{invoice['id']}/refresh").json()["invoice"]["lines"][0]
+    assert (line["amount"], line["adjustment_amount"]) == (50.0, None)
+
+
+def test_refresh_keeps_an_unchanged_lines_adjustment(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    line_id = invoice["lines"][0]["id"]
+    client.put(f"/invoices/{invoice['id']}/lines/{line_id}", json={"adjustment_amount": -5})
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))  # something else changes
+    lines = client.post(f"/invoices/{invoice['id']}/refresh").json()["invoice"]["lines"]
+    kept = next(line for line in lines if line["id"] == line_id)
+    assert kept["adjustment_amount"] == -5.0
+
+
+def _cancel(client, booking):
+    with patch("routers.bookings.get_calendar_service", return_value=MagicMock()):
+        client.delete(f"/bookings/{booking['public_id']}")
+
+
+def _rename_attendee(client, payer):
+    client.put(f"/contacts/{payer['id']}", json={"first_name": "Renamed", "last_name": "Payer"})
+
+
+# Every way a calendar draft goes stale. Each gets the draft's booking and its context.
+STALE = {
+    "charge changed": lambda c, b, link, tutor, payer: c.put(f"/bookings/{b['public_id']}", json={**_put_body(link), "charge": 50}),
+    "moved in the month": lambda c, b, link, tutor, payer: _move(b, LAST_MONTH + timedelta(days=1)),
+    "attendee renamed": lambda c, b, link, tutor, payer: _rename_attendee(c, payer),
+    "deleted": lambda c, b, link, tutor, payer: c.delete(f"/bookings/{b['public_id']}/permanent"),
+    "cancelled": lambda c, b, link, tutor, payer: _cancel(c, b),
+    "moved out of the month": lambda c, b, link, tutor, payer: _move(b, MONTH_START + timedelta(hours=1)),
+    "new session": lambda c, b, link, tutor, payer: _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2)),
+    "new item": lambda c, b, link, tutor, payer: _item(payer, LAST_MONTH),
+}
+
+
+@pytest.mark.parametrize("change", STALE)
+def test_a_stale_draft_cannot_be_finalized(client, link, tutor, payer, change):
+    booking = _booking(link, tutor, payer)
+    _item(payer, LAST_MONTH - timedelta(days=1))  # an item already on it, so "deleted" still leaves a line
+    invoice = _draft_month(client)[0]
+    STALE[change](client, booking, link, tutor, payer)
+    assert _set_status(client, invoice, "finalized").status_code == 409
+    client.post(f"/invoices/{invoice['id']}/refresh")
+    assert _set_status(client, invoice, "finalized").status_code == 200
+
+
+def test_a_deleted_item_blocks_finalizing(client, payer):
+    item_id = _item(payer, LAST_MONTH)
+    _item(payer, LAST_MONTH)
+    invoice = _draft_month(client)[0]
+    client.delete(f"/invoice-items/{item_id}")
+    assert _set_status(client, invoice, "finalized").status_code == 409
+
+
+def test_a_stale_ad_hoc_invoice_cannot_be_finalized(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]}).json()
+    _move(booking, LAST_MONTH + timedelta(days=1))
+    assert _set_status(client, invoice, "finalized").status_code == 409
+
+
+def test_a_stale_subscription_draft_cannot_be_finalized(client, payer, link, tutor):
+    """Built as rows: simulates an enrollment made last month."""
+    rate = client.post("/rates/", json={
+        "name": "Monthly", "amount": 400, "unit": "per_month", "included_minutes": 60, "overage_amount": 60,
+    }).json()
+    started = MONTH_START - relativedelta(months=1)
+    with TestingSessionLocal() as db:
+        enrollment = Enrollment(contact_id=payer["id"], started_at=started,
+                                rates=[EnrollmentRate(effective_from=started, rate_id=rate["id"])])
+        db.add(enrollment)
+        db.commit()
+        enrollment_id = enrollment.id
+    invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    _booking(link, tutor, payer, LAST_MONTH)  # a late session in the previous cycle
+    assert _set_status(client, invoice, "finalized").status_code == 409
+
+
+def test_a_clean_draft_finalizes(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    assert _set_status(client, _draft_month(client)[0], "finalized").status_code == 200
+
+
+def test_only_a_draft_can_be_refreshed(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    invoice = _finalized(client)
+    assert client.post(f"/invoices/{invoice['id']}/refresh").status_code == 409
+
+
+def test_a_subscription_draft_sees_a_late_session(client, payer, link, tutor):
+    """Built as rows: simulates an enrollment made last month."""
+    rate = client.post("/rates/", json={
+        "name": "Monthly", "amount": 400, "unit": "per_month", "included_minutes": 60, "overage_amount": 60,
+    }).json()
+    started = MONTH_START - relativedelta(months=1)
+    with TestingSessionLocal() as db:
+        enrollment = Enrollment(contact_id=payer["id"], started_at=started,
+                                rates=[EnrollmentRate(effective_from=started, rate_id=rate["id"])])
+        db.add(enrollment)
+        db.commit()
+        enrollment_id = enrollment.id
+    _booking(link, tutor, payer, LAST_MONTH)  # uses the hour included
+    invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    assert _diff(invoice) == (0, 0, 0)
+    # A late session before it: it takes the hour, so the first one becomes overage
+    _booking(link, tutor, payer, LAST_MONTH - timedelta(days=1))
+    assert _diff(invoice) == (1, 0, 1)
 
 
 # --- drafting a subscription cycle by hand ---

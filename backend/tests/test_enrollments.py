@@ -22,9 +22,8 @@ def _iso(dt: datetime) -> str:
 
 
 def _dt(value: str) -> datetime:
-    """A response datetime as UTC. SQLite drops tzinfo, so naive means UTC."""
-    dt = datetime.fromisoformat(value)
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    """A response datetime, parsed."""
+    return datetime.fromisoformat(value)
 
 
 def _days(n: float) -> datetime:

@@ -192,7 +192,7 @@ else:
 # PYTHON-side default (Column(..., default=...)), which SQLAlchemy applies on ORM writes but
 # raw SQL bypasses completely. Miss one and this script dies on a NOT NULL violation — there's
 # no static check that catches it. As of now that set is:
-#   bookings        public_id, timezone, status, is_no_show, sms_opt_in
+#   bookings        public_id, status, is_no_show, sms_opt_in
 #   booking_series  public_id, freq, interval, sms_opt_in
 # Add a NOT NULL column with a Python-side default to either model and it must be added here too.
 # To list the current set: for each NOT NULL, non-PK column, flag any with .default set and
@@ -222,12 +222,12 @@ def insert_standalone_booking(event_date, start_time, end_time, booking_link, co
     rate_id is the link's, copied the way create_booking does."""
     cur.execute("""
         INSERT INTO bookings (
-            public_id, tutor_id, booking_link_id, rate_id, start, "end", timezone, google_event_id, status,
+            public_id, tutor_id, booking_link_id, rate_id, start, "end", google_event_id, status,
             is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
     """, (
         str(uuid4()), tutor_id, booking_link["id"], booking_link["rate_id"],
-        to_utc(event_date, start_time), to_utc(event_date, end_time), "America/New_York",
+        to_utc(event_date, start_time), to_utc(event_date, end_time),
         google_event_id, contact_id, contact_id,
     ))
 
@@ -294,13 +294,13 @@ for week in range(8):
     occ_start = to_utc(occ_date, "17:00")
     cur.execute("""
         INSERT INTO bookings (
-            public_id, series_id, tutor_id, booking_link_id, rate_id, start, "end", timezone, google_event_id,
+            public_id, series_id, tutor_id, booking_link_id, rate_id, start, "end", google_event_id,
             status, is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
     """, (
         f"{series_public_id}:{int(occ_start.timestamp())}",
         series_id, tutor_id, booking_link_recurring["id"], booking_link_recurring["rate_id"],
-        occ_start, to_utc(occ_date, "18:30"), "America/New_York",
+        occ_start, to_utc(occ_date, "18:30"),
         "demo-series-fake-event-id",
         john_contact, john_contact,
     ))

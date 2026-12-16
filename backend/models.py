@@ -23,8 +23,8 @@ class Contact(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     created = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    # Nullable because a child attendee has no address of their own. Postgres and SQLite both treat
-    # NULLs as distinct under UNIQUE, so many contacts share the null without a partial index.
+    # Nullable because a child attendee has no address of their own. Postgres treats NULLs as
+    # distinct under UNIQUE, so many contacts share the null without a partial index.
     # Stored lowercased and stripped. Plus-addressing is left intact, jane+x@ is a different address.
     email = Column(String, nullable=True, unique=True)
     first_name = Column(String, nullable=False)
@@ -104,7 +104,7 @@ class Rate(Base):
         CheckConstraint("overage_amount IS NULL OR overage_amount >= 0", name="chk_rate_overage_non_negative"),
         # One live rate per name. Archived rates may repeat.
         Index("uq_rate_name_live", "name", unique=True,
-              sqlite_where=text("archived_at IS NULL"), postgresql_where=text("archived_at IS NULL")),
+              postgresql_where=text("archived_at IS NULL")),
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -131,7 +131,7 @@ class Enrollment(Base):
     __table_args__ = (
         # One open enrollment per contact. Partial, so closed ones pile up freely.
         Index("uq_enrollment_open_per_contact", "contact_id", unique=True,
-              sqlite_where=text("ended_at IS NULL"), postgresql_where=text("ended_at IS NULL")),
+              postgresql_where=text("ended_at IS NULL")),
         # No empty ranges: an enrollment ends after it starts.
         CheckConstraint("ended_at IS NULL OR ended_at > started_at", name="chk_enrollment_dates_order"),
     )
@@ -162,8 +162,7 @@ class Enrollment(Base):
         current = self.rates[0]
         # Walk oldest to newest, keeping the last row that has started
         for row in self.rates:
-            starts = row.effective_from if row.effective_from.tzinfo else row.effective_from.replace(tzinfo=UTC)  # SQLite drops tzinfo
-            if starts > at:
+            if row.effective_from > at:
                 break  # this row and every later one are still ahead
             current = row
         return current.rate
@@ -358,12 +357,10 @@ class BookingLink(Base):
             f"interval IN ({', '.join(str(i) for i in SUPPORTED_INTERVALS)})",
             name="chk_booking_link_interval",
         ),
-        # Slug is unique among ACTIVE links only — archiving releases the name for reuse. Both
-        # Postgres and SQLite support partial indexes, so tests and prod agree.
+        # Slug is unique among ACTIVE links only — archiving releases the name for reuse.
         Index(
             "uq_booking_link_slug_active", "slug", unique=True,
             postgresql_where=text("status = 'active'"),
-            sqlite_where=text("status = 'active'"),
         ),
     )
 
@@ -594,7 +591,6 @@ class Booking(Base):
     booking_type_id = Column(Integer, ForeignKey("booking_types.id", ondelete="SET NULL"), nullable=True, index=True)
     start = Column(DateTime(timezone=True), nullable=False)
     end = Column(DateTime(timezone=True), nullable=False)
-    timezone = Column(String, nullable=False, default="America/New_York")  # booker's timezone — display/email only, all scheduling logic uses UTC
     google_event_id = Column(String, nullable=False) #derived after google creates the event, not passed in
     status = Column(String, nullable=False, default="confirmed")
     is_no_show = Column(Boolean, nullable=False, default=False)
@@ -693,12 +689,11 @@ class Invoice(Base):
     __tablename__ = "invoices"
     __table_args__ = (
         # One subscription invoice per enrollment per cycle, and one calendar invoice per payer per month.
-        # Voided ones don't count, so a period can be reissued. Ad-hoc invoices have no period, and
-        # NULLs never match, so any number of them can coexist.
+        # Voided ones don't count, so a voided period can be drafted again by hand. Ad-hoc invoices have
+        # no period, and NULLs never match, so any number of them can coexist.
         Index("uq_invoice_subscription_period", "subscription_enrollment_id", "period_start", unique=True,
-              sqlite_where=text("status != 'void'"), postgresql_where=text("status != 'void'")),
+              postgresql_where=text("status != 'void'")),
         Index("uq_invoice_calendar_period", "payer_id", "period_start", unique=True,
-              sqlite_where=text("subscription_enrollment_id IS NULL AND status != 'void'"),
               postgresql_where=text("subscription_enrollment_id IS NULL AND status != 'void'")),
         CheckConstraint(f"status IN {_INVOICE_STATUSES_SQL}", name="chk_invoice_status"),
         CheckConstraint(f"payment_status IN {_PAYMENT_STATUSES_SQL}", name="chk_invoice_payment_status"),
@@ -780,9 +775,9 @@ class InvoiceLine(Base):
         ),
         # Each booking and each item is billed by at most one line.
         Index("uq_invoice_line_booking", "booking_id", unique=True,
-              sqlite_where=text("booking_id IS NOT NULL"), postgresql_where=text("booking_id IS NOT NULL")),
+              postgresql_where=text("booking_id IS NOT NULL")),
         Index("uq_invoice_line_item", "invoice_item_id", unique=True,
-              sqlite_where=text("invoice_item_id IS NOT NULL"), postgresql_where=text("invoice_item_id IS NOT NULL")),
+              postgresql_where=text("invoice_item_id IS NOT NULL")),
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -884,12 +879,9 @@ class BookingRequest(Base):
 
     type = Column(String, nullable=False)  # 'cancel_occurrence' | 'reschedule_occurrence' | 'cancel_series' | 'reschedule_series'
     status = Column(String, nullable=False, default="pending")  # 'pending' | 'approved' | 'denied'
-    # for reschedule requests: the slot the booker picked, stored as UTC-aware (booking_in.start/end are
-    # already UTC after BookingReschedule.validate_and_convert runs). Stored with tzinfo so _convert_to_utc
-    # hits the dt.tzinfo-is-not-None branch at approve time — no double conversion.
+    # for reschedule requests: the slot the booker picked, as UTC (converted when the request came in)
     requested_start = Column(DateTime(timezone=True), nullable=True)
     requested_end = Column(DateTime(timezone=True), nullable=True)
-    requested_timezone = Column(String, nullable=True)
     requested_tutor_id = Column(Integer, ForeignKey("tutors.id"), nullable=True)
     reason = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC))

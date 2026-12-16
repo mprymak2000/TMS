@@ -180,7 +180,7 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)):
     # Their dependents would be left with nobody to book or bill for them.
     if db.query(ContactManager).filter(ContactManager.manager_id == contact_id).first():
         raise HTTPException(status_code=409, detail="Cannot delete a contact who manages others")
-    # Only "someone manages them" rows can remain. Cleared explicitly so SQLite matches Postgres.
+    # Only "someone manages them" rows can remain; they're the contact's own and go with it.
     db.query(ContactManager).filter(ContactManager.managed_id == contact_id).delete(synchronize_session=False)
     db.delete(db_contact)
     db.commit()

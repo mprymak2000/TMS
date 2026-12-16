@@ -1,39 +1,52 @@
-import pytest
-from datetime import UTC, datetime
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
-import sys
 import os
+import sys
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, make_url, text
+from sqlalchemy.orm import sessionmaker
+
 sys.path.insert(0, os.path.dirname(__file__))
 
-from main import app
 from database import Base, get_db
+from main import app
 from models import Settings
 
-SQLALCHEMY_TEST_DATABASE_URL = "sqlite:///./test.db"
+# Tests run on Postgres, the same database as production, in their own database so they never touch
+# real data. Docker must be up; the database is created on first run.
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "postgresql+psycopg2://postgres:password@localhost:5432/tms_test")
 
-engine = create_engine(SQLALCHEMY_TEST_DATABASE_URL, connect_args={"check_same_thread": False})
+engine = create_engine(TEST_DATABASE_URL)
 TestingSessionLocal = sessionmaker(bind=engine)
 
 
-# SQLite ships with FK enforcement off by default, unlike Postgres which always enforces it.
-# The pragma is per-connection (not persisted in the DB file), so it has to be set on every
-# new connection — without this, ON DELETE CASCADE/RESTRICT silently no-op in tests.
-@event.listens_for(engine, "connect")
-def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
-    dbapi_connection.execute("PRAGMA foreign_keys=ON")
+def _create_test_database():
+    """Create the test database if it's missing (e.g. after `docker compose down -v`)."""
+    url = make_url(TEST_DATABASE_URL)
+    server = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    with server.connect() as conn:
+        exists = conn.scalar(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": url.database})
+        if not exists:
+            conn.execute(text(f'CREATE DATABASE "{url.database}"'))
+    server.dispose()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _schema():
+    """Fresh tables once per run, so a model change is picked up without a manual reset."""
+    _create_test_database()
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    yield
 
 
 @pytest.fixture
 def client():
-    Base.metadata.create_all(bind=engine)
     # Seed the required Settings singleton. Tests use UTC so schedule/busy times align.
     # DST-specific tests call _set_business_tz(db, "America/New_York") to override.
     with TestingSessionLocal() as s:
-        if not s.query(Settings).filter(Settings.id == 1).first():
-            s.add(Settings(id=1, business_timezone="UTC"))
-            s.commit()
+        s.add(Settings(id=1, business_timezone="UTC"))
+        s.commit()
 
     def override_get_db():
         db = TestingSessionLocal()
@@ -47,7 +60,11 @@ def client():
     yield TestClient(app)
 
     app.dependency_overrides.clear()
-    Base.metadata.drop_all(bind=engine)
+    # Empty every table between tests; ids restart at 1
+    tables = ", ".join(f'"{table.name}"' for table in Base.metadata.sorted_tables)
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+
 
 @pytest.fixture
 def setup(client):
@@ -63,6 +80,7 @@ def setup(client):
         "unit": "per_hour",   # what Lesson's fee math assumes
     }).json()
     # The 1st of this month: the earliest date that isn't in a closed month.
+    from datetime import UTC, datetime
     month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     enrollment = client.post("/enrollments/", json={
         "contact_id": contact["id"],
@@ -80,6 +98,7 @@ def setup(client):
         "date": "2024-01-01"
     }
     return enrollment, tutor, lesson
+
 
 @pytest.fixture
 def setup_update(setup):

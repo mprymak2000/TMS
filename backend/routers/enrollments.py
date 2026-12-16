@@ -29,11 +29,6 @@ def _pick_rate(db: Session, rate_id: int | None, custom_rate: CustomRateCreate |
     return rate
 
 
-def _utc(dt: datetime) -> datetime:
-    """Naive means UTC (SQLite drops tzinfo on read; a body may omit it)."""
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-
-
 def _open_period_start(settings: Settings) -> datetime:
     """Midnight on the 1st of this month, business time, as UTC.
     Earlier months are closed: no enrollment date may be set, moved or deleted before this."""
@@ -118,13 +113,13 @@ def create_enrollment(
     if is_subscription:
         if enrollment_in.ended_at is not None:
             raise HTTPException(status_code=422, detail="A subscription's end date is set by cancelling it")
-        start = _utc(enrollment_in.started_at) if enrollment_in.started_at else datetime.now(UTC)
+        start = enrollment_in.started_at or datetime.now(UTC)
         end = None
     else:
         if enrollment_in.started_at is None:
             raise HTTPException(status_code=422, detail="A start date is required")
-        start = _utc(enrollment_in.started_at)
-        end = _utc(enrollment_in.ended_at) if enrollment_in.ended_at else None
+        start = enrollment_in.started_at
+        end = enrollment_in.ended_at
 
     if start < _open_period_start(settings):
         raise HTTPException(status_code=409, detail="Cannot start an enrollment in a closed billing period")
@@ -152,7 +147,7 @@ def change_rate(
 ):
     """Move one client or many to a rate from a date. Each gets a row at its switch date (monthly:
     the first renewal on or after the date). Never archives anything. One refusal stops the lot."""
-    effective_at = _utc(change_in.effective_at)
+    effective_at = change_in.effective_at
     tz = ZoneInfo(settings.business_timezone)
     if effective_at < _open_period_start(settings):
         raise HTTPException(status_code=409, detail="Cannot change a rate in a closed billing period")
@@ -166,7 +161,7 @@ def change_rate(
     for enrollment in enrollments:
         name = f"{enrollment.contact.first_name} {enrollment.contact.last_name}"
         switch = switch_date(enrollment, effective_at, tz)
-        end = _utc(enrollment.ended_at) if enrollment.ended_at else None
+        end = enrollment.ended_at
 
         # Refuse what the new row would get wrong
         if rate.unit != enrollment.unit:
@@ -175,7 +170,7 @@ def change_rate(
             raise HTTPException(status_code=409, detail=f"{name}'s enrollment ends before the change would start")
         if enrollment.rate_on(switch).id == rate.id:
             raise HTTPException(status_code=409, detail=f"{name} is already on this rate then")
-        if any(_utc(row.effective_from) > switch for row in enrollment.rates):
+        if any(row.effective_from > switch for row in enrollment.rates):
             raise HTTPException(status_code=409, detail=f"{name} already has a later rate change. Undo it first")
         if _billed_between(db, enrollment.contact_id, switch, end):
             raise HTTPException(status_code=409, detail=f"{name} has finalized sessions after the switch date. Void the invoice first")
@@ -189,7 +184,7 @@ def change_rate(
 
         # Add the row
         first = enrollment.rates[0]
-        if switch == _utc(first.effective_from):
+        if switch == first.effective_from:
             first.rate_id = rate.id  # switches at its start: replace the first rate
         else:
             enrollment.rates.append(EnrollmentRate(effective_from=switch, rate_id=rate.id))
@@ -211,7 +206,7 @@ def undo_rate_change(enrollment_id: int, row_id: int, db: Session = Depends(get_
         raise HTTPException(status_code=404, detail="Rate change not found")
     if row is db_enrollment.rates[0]:
         raise HTTPException(status_code=409, detail="The starting rate can't be removed")
-    if _utc(row.effective_from) <= datetime.now(UTC):
+    if row.effective_from <= datetime.now(UTC):
         raise HTTPException(status_code=409, detail="This rate change has already started")
     db_enrollment.rates.remove(row)  # delete-orphan removes the row
     db.commit()
@@ -229,22 +224,22 @@ def update_enrollment(
     if not db_enrollment:
         raise HTTPException(status_code=404, detail="Enrollment not found")
     contact_id = db_enrollment.contact_id
-    old_start = _utc(db_enrollment.started_at)
-    old_end = _utc(db_enrollment.ended_at) if db_enrollment.ended_at else None
+    old_start = db_enrollment.started_at
+    old_end = db_enrollment.ended_at
 
     if db_enrollment.unit == "per_month":
         # Its end is only set by cancel. Its start can change only until it begins. Left out means unchanged.
         if enrollment_in.ended_at is not None:
             raise HTTPException(status_code=422, detail="A subscription's end date is set by cancelling it")
-        new_start = _utc(enrollment_in.started_at) if enrollment_in.started_at else old_start
+        new_start = enrollment_in.started_at or old_start
         new_end = old_end
         if new_start != old_start and old_start <= datetime.now(UTC):
             raise HTTPException(status_code=409, detail="Cannot change a subscription's start after it begins")
     else:
         if enrollment_in.started_at is None:
             raise HTTPException(status_code=422, detail="A start date is required")
-        new_start = _utc(enrollment_in.started_at)
-        new_end = _utc(enrollment_in.ended_at) if enrollment_in.ended_at else None
+        new_start = enrollment_in.started_at
+        new_end = enrollment_in.ended_at
 
     # Moving a date hands the time between old and new to a different enrollment (or none).
     # Only those stretches are checked. A None end means no upper bound.
@@ -272,7 +267,7 @@ def update_enrollment(
 
     # Moving the start while a rate change is scheduled
     if new_start != old_start and len(db_enrollment.rates) > 1:
-        next_change = _utc(db_enrollment.rates[1].effective_from)
+        next_change = db_enrollment.rates[1].effective_from
         # Monthly: renewals count from the start, so the change would land mid-month
         # Hourly: starting on or after the change would put the old rate after the new one
         if db_enrollment.unit == "per_month" or new_start >= next_change:
@@ -297,7 +292,7 @@ def cancel_enrollment(enrollment_id: int, db: Session = Depends(get_db), setting
         raise HTTPException(status_code=409, detail="Only a subscription can be cancelled")
     now = datetime.now(UTC)
     # Not started: it covers no time and can't have invoices, so it just never happens.
-    if _utc(db_enrollment.started_at) > now:
+    if db_enrollment.started_at > now:
         response = EnrollmentResponse.model_validate(db_enrollment)  # read before the row is gone
         db.delete(db_enrollment)
         db.commit()
@@ -323,11 +318,11 @@ def uncancel_enrollment(enrollment_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Only a subscription can be uncancelled")
     if db_enrollment.ended_at is None:
         raise HTTPException(status_code=409, detail="This subscription isn't cancelled")
-    if _utc(db_enrollment.ended_at) <= datetime.now(UTC):
+    if db_enrollment.ended_at <= datetime.now(UTC):
         raise HTTPException(status_code=409, detail="This subscription has already ended")
 
     # Uncancelling gives back everything from the end date onward. Nothing else may sit there.
-    old_end = _utc(db_enrollment.ended_at)
+    old_end = db_enrollment.ended_at
     if _overlaps(db, db_enrollment.contact_id, old_end, None, exclude_id=enrollment_id):
         raise HTTPException(status_code=409, detail="Cannot uncancel: another enrollment for this client starts after it")
     # Backup: that stretch is in the future, so nothing there should be invoiced.
@@ -348,7 +343,7 @@ def delete_enrollment(enrollment_id: int, db: Session = Depends(get_db), setting
     if not db_enrollment:
         raise HTTPException(status_code=404, detail="Enrollment not found")
     # Deleting rewrites its whole range. Closed months are never rewritten.
-    if _utc(db_enrollment.started_at) < _open_period_start(settings):
+    if db_enrollment.started_at < _open_period_start(settings):
         raise HTTPException(status_code=409, detail="Can't delete: this enrollment reaches into a closed billing period.")
     if _billed_between(db, db_enrollment.contact_id, db_enrollment.started_at, db_enrollment.ended_at):
         raise HTTPException(status_code=409, detail="Can't delete: sessions in this enrollment are on a finalized invoice.")

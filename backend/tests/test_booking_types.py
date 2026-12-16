@@ -80,7 +80,7 @@ def test_changing_a_links_type_leaves_existing_bookings_alone(client):
         **booking_link_standalone, "slug": "consult", "booking_type_id": new["id"],
         "availability": availability,
     })
-    after = _book(client, tutor, link, start="2099-06-17T16:00:00", end="2099-06-17T17:30:00")
+    after = _book(client, tutor, link, start="2099-06-17T16:00:00-04:00", end="2099-06-17T17:30:00-04:00")
 
     assert client.get(f"/bookings/{before['id']}").json()["booking_type_id"] == old["id"]
     assert client.get(f"/bookings/{after['id']}").json()["booking_type_id"] == new["id"]
@@ -93,7 +93,7 @@ def test_two_links_can_share_one_type(client):
     a = _link(client, availability, "weekly", shared["id"])
     b = _link(client, availability, "one-off", shared["id"])
     _book(client, tutor, a)
-    _book(client, tutor, b, start="2099-06-17T16:00:00", end="2099-06-17T17:30:00")
+    _book(client, tutor, b, start="2099-06-17T16:00:00-04:00", end="2099-06-17T17:30:00-04:00")
 
     body = client.get(f"/bookings/?booking_type_ids={shared['id']}&time_min=2099-01-01T00:00:00Z&time_max=2100-01-01T00:00:00Z").json()
     assert len(body["items"]) == 2                          # one bucket under Type
@@ -135,8 +135,8 @@ def test_reschedule_carries_the_type_forward(client):
 
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         moved = client.post(f"/bookings/{booking['id']}/reschedule", json={
-            "tutor_id": tutor["id"], "start": "2099-06-17T16:00:00",
-            "end": "2099-06-17T17:30:00", "timezone": "America/New_York",
+            "tutor_id": tutor["id"], "start": "2099-06-17T16:00:00-04:00",
+            "end": "2099-06-17T17:30:00-04:00",
         }).json()
     assert moved["booking_type_id"] == t["id"]
 
@@ -249,20 +249,14 @@ def test_virtual_and_materialized_occurrences_agree_field_for_field(client):
     })
     after = next(i for i in client.get(f"/bookings/?{window}").json()["items"] if i["id"] == ref)
 
-    # start/end differ only by a `Z` suffix under SQLite, which drops tzinfo on read (Postgres
-    # doesn't), so compare those as instants. `timezone` genuinely disagrees — virtual reports the
-    # business zone, materialized the booker's — but that column is a request-time conversion input
-    # on its way out, so it isn't worth reconciling.
-    ignore = {"start", "end", "timezone"}
+    # created/last_modified differ by design: a virtual occurrence reports its series', a materialized
+    # one its own
+    ignore = {"created", "last_modified"}
     assert {k: v for k, v in before.items() if k not in ignore} == \
            {k: v for k, v in after.items() if k not in ignore}, (
         "a virtual occurrence and its materialized twin disagree — a field is probably set in "
         "_ensure_occurrence but missing from _virtual_occurrences, or vice versa"
     )
-    for field in ("start", "end"):
-        virtual = datetime.fromisoformat(before[field].replace("Z", "+00:00"))
-        materialized = datetime.fromisoformat(after[field].replace("Z", "+00:00"))
-        assert virtual == materialized.replace(tzinfo=materialized.tzinfo or UTC)
 
 
 # ── FACETS ──────────────────────────────────────────────────────────────────
@@ -278,7 +272,7 @@ def _two_typed_bookings(client):
           payer={"first_name": "Alice", "last_name": "Smith", "email": "alice@example.com", "phone": "555-0001"})
     _book(client, tutor, link_b,
           payer={"first_name": "Bob", "last_name": "Jones", "email": "bob@example.com", "phone": "555-0002"},
-          start="2099-06-11T16:00:00", end="2099-06-11T17:00:00")
+          start="2099-06-11T16:00:00-04:00", end="2099-06-11T17:00:00-04:00")
     return tutoring, consult, link_a, link_b
 
 
@@ -309,7 +303,7 @@ def test_series_booking_type_facet_self_excludes(client):
     link_a = _link(client, availability, "weekly", tutoring["id"], recurring=True)
     link_b = _link(client, availability, "biweekly", consult["id"], recurring=True)
     _book(client, tutor, link_a)
-    _book(client, tutor, link_b, start="2099-06-11T16:00:00", end="2099-06-11T17:00:00")
+    _book(client, tutor, link_b, start="2099-06-11T16:00:00-04:00", end="2099-06-11T17:00:00-04:00")
 
     body = client.get(f"/bookings/booking-series?booking_type_ids={tutoring['id']}").json()
 
@@ -323,7 +317,7 @@ def test_reclassifying_one_booking_moves_only_that_row(client):
     tutoring, consult = _type(client, "Tutoring"), _type(client, "Consultation", "#0ea5e9")
     link = _link(client, availability, "weekly", tutoring["id"])
     first = _book(client, tutor, link)
-    second = _book(client, tutor, link, start="2099-06-11T16:00:00", end="2099-06-11T17:00:00")
+    second = _book(client, tutor, link, start="2099-06-11T16:00:00-04:00", end="2099-06-11T17:00:00-04:00")
 
     client.put(f"/bookings/{first['id']}", json={
         "cancel_mode": "auto",

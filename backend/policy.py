@@ -6,9 +6,7 @@ from datetime import UTC, datetime
 
 
 def minutes_until(start: datetime) -> float:
-    """Defensive against naive datetimes — SQLite doesn't preserve tz-awareness."""
-    start_tz = start if start.tzinfo else start.replace(tzinfo=UTC)
-    return (start_tz - datetime.now(UTC)).total_seconds() / 60
+    return (start - datetime.now(UTC)).total_seconds() / 60
 
 
 def get_cancel_action(policy, minutes_until: float) -> str:

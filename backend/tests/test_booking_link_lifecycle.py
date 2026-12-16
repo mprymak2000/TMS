@@ -90,8 +90,7 @@ def test_reschedule_still_works_on_paused_link(client):
     booking = _make_booking(client, link, tutor).json()
     client.patch(f"/booking_links/{link['id']}", json={"status": "paused"})
 
-    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00", "end": "2099-06-17T17:30:00",
-            "timezone": "America/New_York"}
+    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00-04:00", "end": "2099-06-17T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post(f"/bookings/{booking['id']}/reschedule", json=body)
     assert response.status_code == 200
@@ -102,8 +101,7 @@ def test_reschedule_blocked_on_archived_link(client):
     booking = _make_booking(client, link, tutor).json()
     client.delete(f"/booking_links/{link['id']}")
 
-    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00", "end": "2099-06-17T17:30:00",
-            "timezone": "America/New_York"}
+    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00-04:00", "end": "2099-06-17T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post(f"/bookings/{booking['id']}/reschedule", json=body)
     assert response.status_code == 400
@@ -205,8 +203,7 @@ def test_reassign_restores_reschedule_after_archive(client):
 
     replacement = _make_link(client, availability, slug="replacement").json()
 
-    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00", "end": "2099-06-17T17:30:00",
-            "timezone": "America/New_York"}
+    body = {"tutor_id": tutor["id"], "start": "2099-06-17T16:00:00-04:00", "end": "2099-06-17T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         assert client.post(f"/bookings/{booking['id']}/reschedule", json=body).status_code == 400
 

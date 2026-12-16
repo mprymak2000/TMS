@@ -4,6 +4,7 @@ The resolver is exercised through POST /bookings/ rather than called directly, s
 real path including the relationship link. Every branch in resolve_attendee's docstring has a test
 here, including the ones that deliberately duplicate.
 """
+import threading
 from unittest.mock import patch
 
 from conftest import TestingSessionLocal
@@ -21,8 +22,8 @@ from tests.test_bookings import (
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
-SLOT_B = {"start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"}
-SLOT_C = {"start": "2099-06-12T16:00:00", "end": "2099-06-12T17:00:00"}
+SLOT_B = {"start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"}
+SLOT_C = {"start": "2099-06-12T16:00:00-04:00", "end": "2099-06-12T17:00:00-04:00"}
 
 PAYER = {"first_name": "Dana", "last_name": "Ruiz", "email": "dana@example.com", "phone": "555-0101"}
 
@@ -49,6 +50,82 @@ def _contacts():
 def _links():
     with TestingSessionLocal() as db:
         return db.query(ContactManager).order_by(ContactManager.id).all()
+
+
+# ── simultaneous bookings ────────────────────────────────────────────────────
+
+def _book_in_thread(client, tutor, link, **kwargs):
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(response=_book(client, tutor, link, **kwargs)))
+    thread.start()
+    return thread, result
+
+
+def test_two_bookings_for_a_new_payer_share_one_contact(client):
+    """The second waits for the first's insert, then reuses the row instead of a 500."""
+    tutor, link = setup_standalone(client)
+
+    # The first booking, mid-transaction: the payer inserted, not committed
+    first = TestingSessionLocal()
+    first.add(Contact(email=PAYER["email"], first_name="Dana", last_name="Ruiz"))
+    first.flush()
+
+    thread, result = _book_in_thread(client, tutor, link)
+    thread.join(timeout=1)
+    assert thread.is_alive()  # waiting on the first's row
+
+    first.commit()
+    first.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 201
+    assert [c.email for c in _contacts()].count(PAYER["email"]) == 1
+
+
+def test_two_bookings_for_a_new_emailless_dependent_share_one_contact(client):
+    """The second waits on the payer's lock, then finds the dependent the first created."""
+    tutor, link = setup_standalone(client)
+    payer_id = _book(client, tutor, link).json()["payer"]["id"]
+
+    # The first booking, mid-transaction: the payer locked, the dependent and link added, not committed
+    first = TestingSessionLocal()
+    first.query(Contact).filter(Contact.id == payer_id).with_for_update().one()
+    kid = Contact(first_name="Leo", last_name="Ruiz")
+    first.add(kid)
+    first.flush()
+    first.add(ContactManager(manager_id=payer_id, managed_id=kid.id))
+    first.flush()
+
+    thread, result = _book_in_thread(client, tutor, link, attendee={"first_name": "Leo", "last_name": "Ruiz"}, **SLOT_B)
+    thread.join(timeout=1)
+    assert thread.is_alive()  # waiting on the payer's lock
+
+    first.commit()
+    first.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 201
+    assert [c.first_name for c in _contacts()].count("Leo") == 1
+
+
+def test_two_payers_booking_the_same_new_dependent_share_one_contact(client):
+    """Two parents, one new kid with an email: the second waits for the first's insert, then reuses it."""
+    tutor, link = setup_standalone(client)
+    kid = {"first_name": "Leo", "last_name": "Ruiz", "email": "leo@example.com"}
+
+    # Mom's booking, mid-transaction: the kid inserted, not committed
+    first = TestingSessionLocal()
+    first.add(Contact(**kid))
+    first.flush()
+
+    dad = {"first_name": "Sam", "last_name": "Ruiz", "email": "sam@example.com", "phone": "555-0102"}
+    thread, result = _book_in_thread(client, tutor, link, payer=dad, attendee=kid, **SLOT_B)
+    thread.join(timeout=1)
+    assert thread.is_alive()  # waiting on the kid's row
+
+    first.commit()
+    first.close()
+    thread.join(timeout=10)
+    assert result["response"].status_code == 201
+    assert [c.email for c in _contacts()].count("leo@example.com") == 1
 
 
 # ── self-booking ─────────────────────────────────────────────────────────────

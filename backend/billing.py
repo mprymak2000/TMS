@@ -16,6 +16,7 @@ in takes them; payer-level items go on whichever of the payer's period drafts co
 runs first. Billing is past-only. Periods are worked out in business time and
 stored as UTC.
 """
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -34,14 +35,8 @@ def money(value) -> Decimal:
     return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
-def _sqlite_utc(dt: datetime) -> datetime:
-    """SQLite (tests) hands back naive datetimes; everything here is stored UTC. Same guard as
-    booking_utils. A no-op on Postgres."""
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-
-
 def _minutes(start: datetime, end: datetime) -> int:
-    return round((_sqlite_utc(end) - _sqlite_utc(start)).total_seconds() / 60)
+    return round((end - start).total_seconds() / 60)
 
 
 def _by_unit(rate: Rate, start: datetime, end: datetime) -> Decimal:
@@ -55,7 +50,7 @@ def booking_amount(booking: Booking) -> Decimal | None:
     if booking.charge is not None:
         return booking.charge
     if booking.covering_enrollment is not None:
-        rate = booking.covering_enrollment.rate_on(_sqlite_utc(booking.start))
+        rate = booking.covering_enrollment.rate_on(booking.start)
         return _by_unit(rate, booking.start, booking.end)
     return None if booking.rate is None else _by_unit(booking.rate, booking.start, booking.end)
 
@@ -94,22 +89,41 @@ def is_subscription():
     return Enrollment.rates.any(EnrollmentRate.rate.has(Rate.unit == "per_month"))
 
 
-def billable():
+def _booking_unbilled_or_on(invoice_id: int | None):
+    """SQL: the session isn't billed, or it's on this draft. With no invoice, just "isn't billed".
+    The diff needs the second form: a draft's own sessions must still count as available to it."""
+    if invoice_id is None:
+        return ~Booking.invoice_line.has()
+    return or_(~Booking.invoice_line.has(), Booking.invoice_line.has(InvoiceLine.invoice_id == invoice_id))
+
+
+def _item_unbilled_or_on(invoice_id: int | None):
+    """SQL: same as _booking_unbilled_or_on, for invoice items."""
+    if invoice_id is None:
+        return ~InvoiceItem.invoice_line.has()
+    return or_(~InvoiceItem.invoice_line.has(), InvoiceItem.invoice_line.has(InvoiceLine.invoice_id == invoice_id))
+
+
+def billable(invoice_id: int | None = None):
     """SQL: what the per-session path can bill. No line yet, already happened, attendee not on a
-    subscription at the time, and it either went ahead or carries a charge (a late-cancel fee)."""
+    subscription at the time, and it either went ahead or carries a charge (a late-cancel fee).
+
+    `invoice_id`: also count sessions already on that draft, so the diff can ask "would this draft
+    still take it?"."""
     return and_(
-        ~Booking.invoice_line.has(),
+        _booking_unbilled_or_on(invoice_id),
         Booking.start < datetime.now(UTC),
         ~Booking.covering_enrollment.has(is_subscription()),
         or_(Booking.status == "confirmed", Booking.charge.isnot(None)),
     )
 
 
-def billable_item():
+def billable_item(invoice_id: int | None = None):
     """SQL: what the non-subscription path can bill. No line yet, and not for an attendee who was on
-    a subscription when it was recorded (those go on the subscription invoice)."""
+    a subscription when it was issued (those go on the subscription invoice). `invoice_id` as in
+    billable()."""
     return and_(
-        ~InvoiceItem.invoice_line.has(),
+        _item_unbilled_or_on(invoice_id),
         ~InvoiceItem.covering_enrollment.has(is_subscription()),
     )
 
@@ -125,7 +139,7 @@ def _month_bounds(at: datetime, tz: ZoneInfo) -> tuple[datetime, datetime]:
 def _cycle_bounds(enrollment: Enrollment, at: datetime, tz: ZoneInfo) -> tuple[datetime, datetime]:
     """The subscription cycle around `at`, counted in whole months from started_at, as UTC. The
     31st falls on the last day of shorter months."""
-    anchor = _sqlite_utc(enrollment.started_at).astimezone(tz)
+    anchor = enrollment.started_at.astimezone(tz)
     local = at.astimezone(tz)
     months = (local.year - anchor.year) * 12 + (local.month - anchor.month)
     if anchor + relativedelta(months=months) > local:
@@ -139,7 +153,7 @@ def switch_date(enrollment: Enrollment, effective_at: datetime, tz: ZoneInfo) ->
     """When a price hike reaches this enrollment. A subscription keeps the cycle it paid for and
     switches at its first renewal on or after the effective date; hourly / per session switches on
     the date itself. Never before the enrollment starts."""
-    started_at = _sqlite_utc(enrollment.started_at)
+    started_at = enrollment.started_at
     if effective_at <= started_at:
         return started_at
     if enrollment.unit != "per_month":
@@ -188,11 +202,11 @@ def calendar_payers(db: Session, at: datetime, settings, skip_invoiced: bool = F
     return payer_ids
 
 
-def _usage_sessions(enrollment: Enrollment, usage_start: datetime, usage_end: datetime):
-    """SQL: the enrollment's unbilled sessions in one cycle. Confirmed and cancelled both use the
-    allowance; rescheduled-away rows don't."""
+def _usage_sessions(enrollment: Enrollment, usage_start: datetime, usage_end: datetime, invoice_id: int | None = None):
+    """SQL: the enrollment's unbilled sessions in one cycle (or on this draft, see
+    _booking_unbilled_or_on). Confirmed and cancelled both use the allowance; rescheduled-away rows don't."""
     return select(Booking).where(
-        ~Booking.invoice_line.has(),                       # not billed yet
+        _booking_unbilled_or_on(invoice_id),               # not billed yet, or on this draft
         Booking.attendee_id == enrollment.contact_id,      # this client's
         Booking.start >= usage_start,                      # inside the cycle
         Booking.start < usage_end,
@@ -228,15 +242,12 @@ def due_subscription_cycles(db: Session, settings) -> list[tuple[int, datetime]]
     invoice_query = select(Invoice.subscription_enrollment_id, Invoice.period_start).where(
         Invoice.subscription_enrollment_id.in_(enrollment_ids),  # these subscriptions' (voided counts)
     )
-    invoiced = {
-        (enrollment_id, _sqlite_utc(period_start))
-        for enrollment_id, period_start in db.execute(invoice_query)
-    }
+    invoiced = set(db.execute(invoice_query).tuples())
 
     due = []
     for enrollment in enrollments:
-        ended_at = enrollment.ended_at and _sqlite_utc(enrollment.ended_at)
-        cycle_start = _sqlite_utc(enrollment.started_at)
+        ended_at = enrollment.ended_at
+        cycle_start = enrollment.started_at
         # Walk the cycles from the start. Stop at now, or after the final one (starting at ended_at).
         while cycle_start <= now and (ended_at is None or cycle_start <= ended_at):
             if (enrollment.id, cycle_start) not in invoiced:
@@ -249,7 +260,7 @@ def due_subscription_cycles(db: Session, settings) -> list[tuple[int, datetime]]
 
 def _booking_line(booking: Booking, amount: Decimal, tz: ZoneInfo) -> InvoiceLine:
     """A line for one session, snapshotting its times. The caller prices it."""
-    start = _sqlite_utc(booking.start)
+    start = booking.start
     attendee = booking.attendee
     return InvoiceLine(
         booking_id=booking.id,
@@ -294,10 +305,20 @@ def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -
     void stays in its own month and waits for that month to be drafted again."""
     tz = ZoneInfo(settings.business_timezone)
     start, end = _month_bounds(at, tz)
+    lines = _calendar_lines(db, payer_id, start, end, tz)
+    if not lines:
+        return None
+    invoice = Invoice(payer_id=payer_id, period_start=start, period_end=end, lines=lines)
+    return _save(db, invoice)
 
+
+def _calendar_lines(db: Session, payer_id: int, start: datetime, end: datetime, tz: ZoneInfo,
+                    invoice_id: int | None = None) -> list[InvoiceLine]:
+    """The lines a calendar invoice for [start, end) gets, unsaved. Shared by the draft and the diff,
+    so the two can't disagree. `invoice_id`: count what's already on that draft as available."""
     # Unbilled sessions that started this month
     booking_query = select(Booking).where(
-        billable(),
+        billable(invoice_id),
         Booking.payer_id == payer_id,
         Booking.start >= start,
         Booking.start < end,
@@ -306,7 +327,7 @@ def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -
 
     # Unbilled invoice items issued this month
     item_query = select(InvoiceItem).where(
-        billable_item(),
+        billable_item(invoice_id),
         InvoiceItem.payer_id == payer_id,
         InvoiceItem.issued_at >= start,
         InvoiceItem.issued_at < end,
@@ -321,11 +342,7 @@ def draft_calendar_invoice(db: Session, payer_id: int, at: datetime, settings) -
         lines.append(_booking_line(booking, amount, tz))
     for item in items:
         lines.append(_item_line(item))
-
-    if not lines:
-        return None
-    invoice = Invoice(payer_id=payer_id, period_start=start, period_end=end, lines=lines)
-    return _save(db, invoice)
+    return lines
 
 
 def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime, settings) -> Invoice:
@@ -347,13 +364,31 @@ def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime
     tz = ZoneInfo(settings.business_timezone)
     start, end = _cycle_bounds(enrollment, at, tz)
 
-    started_at = _sqlite_utc(enrollment.started_at)
-    ended_at = enrollment.ended_at and _sqlite_utc(enrollment.ended_at)
-    is_final = ended_at is not None and start == ended_at
+    started_at = enrollment.started_at
+    ended_at = enrollment.ended_at
     if start < started_at or (ended_at is not None and start > ended_at):
         raise ValueError("That date isn't inside this subscription")
     if start > datetime.now(UTC):
         raise ValueError("This cycle hasn't started yet")
+
+    invoice = Invoice(
+        payer_id=enrollment.payer_id or enrollment.contact_id,
+        subscription_enrollment_id=enrollment.id,
+        period_start=start,
+        period_end=end,
+        lines=_subscription_lines(db, enrollment, start, end, tz),
+    )
+    return _save(db, invoice)
+
+
+def _subscription_lines(db: Session, enrollment: Enrollment, start: datetime, end: datetime, tz: ZoneInfo,
+                        invoice_id: int | None = None) -> list[InvoiceLine]:
+    """The lines the cycle [start, end)'s invoice gets, unsaved: this cycle's fee (none on the final
+    invoice), then the previous cycle's sessions and invoice items. Shared by the draft and the diff.
+    `invoice_id`: count what's already on that draft as available."""
+    started_at = enrollment.started_at
+    ended_at = enrollment.ended_at
+    is_final = ended_at is not None and start == ended_at
 
     # The previous cycle's usage, priced on the rate that cycle ran on. None on the first cycle.
     # Late sessions from older, finalized cycles aren't swept: they show in the missed view and are
@@ -363,13 +398,13 @@ def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime
     items = []
     if start != started_at:
         usage_start, usage_end = _cycle_bounds(enrollment, start - timedelta(microseconds=1), tz)
-        session_query = _usage_sessions(enrollment, usage_start, usage_end).order_by(Booking.start)
+        session_query = _usage_sessions(enrollment, usage_start, usage_end, invoice_id).order_by(Booking.start)
         sessions = db.scalars(session_query).all()
         allocated = allocate_subscription_minutes(sessions, enrollment.rate_on(usage_start))
 
         # Invoice items issued in the previous cycle
         item_query = select(InvoiceItem).where(
-            ~InvoiceItem.invoice_line.has(),       # not billed yet
+            _item_unbilled_or_on(invoice_id),      # not billed yet, or on this draft
             InvoiceItem.payer_id == payer_id,      # this payer's
             InvoiceItem.issued_at >= usage_start,  # inside the previous cycle
             InvoiceItem.issued_at < usage_end,
@@ -395,15 +430,7 @@ def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime
         lines.append(_booking_line(session, amount, tz))
     for item in items:
         lines.append(_item_line(item))
-
-    invoice = Invoice(
-        payer_id=payer_id,
-        subscription_enrollment_id=enrollment.id,
-        period_start=start,
-        period_end=end,
-        lines=lines,
-    )
-    return _save(db, invoice)
+    return lines
 
 
 def retotal(db: Session, invoice: Invoice) -> None:
@@ -473,4 +500,98 @@ def set_invoice_lines(
         for item in items:
             invoice.lines.append(_item_line(item))
 
+    retotal(db, invoice)
+
+
+# ── drift: a draft against its sources ──────────────────────────────────────
+
+@dataclass
+class DraftDiff:
+    """How a draft differs from what drafting it fresh would give now.
+    - changed: (line on the draft, the line it would be now), same source
+    - gone: lines whose source the draft wouldn't take any more (or that has been deleted)
+    - new: unsaved lines a fresh draft would add. Period invoices only."""
+    changed: list[tuple[InvoiceLine, InvoiceLine]] = field(default_factory=list)
+    gone: list[InvoiceLine] = field(default_factory=list)
+    new: list[InvoiceLine] = field(default_factory=list)
+
+    @property
+    def is_clean(self) -> bool:
+        return not (self.changed or self.gone or self.new)
+
+
+def _source_key(line: InvoiceLine) -> tuple[str, int] | None:
+    """What a line bills, as a key to match on. None once its source is gone."""
+    if line.booking_id is not None:
+        return ("booking", line.booking_id)
+    if line.invoice_item_id is not None:
+        return ("item", line.invoice_item_id)
+    if line.enrollment_id is not None:
+        return ("fee", line.enrollment_id)
+    return None
+
+
+def _snapshot(line: InvoiceLine) -> tuple:
+    """The parts of a line that come from its source."""
+    return (money(line.amount), line.description, line.booking_start, line.booking_end)
+
+
+def _expected_lines(db: Session, invoice: Invoice, tz: ZoneInfo) -> list[InvoiceLine]:
+    """What drafting this invoice fresh would give now, unsaved."""
+    if invoice.subscription_enrollment_id is not None:
+        enrollment = db.get(Enrollment, invoice.subscription_enrollment_id)
+        return _subscription_lines(db, enrollment, invoice.period_start, invoice.period_end, tz, invoice.id)
+    if invoice.period_start is not None:
+        return _calendar_lines(db, invoice.payer_id, invoice.period_start, invoice.period_end, tz, invoice.id)
+
+    # Ad hoc: no period, so nothing new. Just what's on it, if it's still billable here.
+    booking_ids = [l.booking_id for l in invoice.lines if l.booking_id is not None]
+    item_ids = [l.invoice_item_id for l in invoice.lines if l.invoice_item_id is not None]
+    bookings = db.scalars(select(Booking).where(
+        billable(invoice.id), Booking.payer_id == invoice.payer_id, Booking.id.in_(booking_ids),
+    )).all()
+    items = db.scalars(select(InvoiceItem).where(
+        billable_item(invoice.id), InvoiceItem.payer_id == invoice.payer_id, InvoiceItem.id.in_(item_ids),
+    )).all()
+    lines = []
+    for booking in bookings:
+        amount = booking_amount(booking)
+        if amount is not None:  # unpriced now: gone
+            lines.append(_booking_line(booking, amount, tz))
+    lines.extend(_item_line(item) for item in items)
+    return lines
+
+
+def draft_diff(db: Session, invoice: Invoice, settings) -> DraftDiff:
+    """Compare a draft with what drafting it fresh would give now. Built from the same line builders
+    as the drafts, so the check and the draft can't disagree. Read-only."""
+    tz = ZoneInfo(settings.business_timezone)
+    expected = {_source_key(line): line for line in _expected_lines(db, invoice, tz)}
+
+    diff = DraftDiff()
+    for line in invoice.lines:
+        key = _source_key(line)
+        if key is None or key not in expected:
+            diff.gone.append(line)  # source deleted, or the draft wouldn't take it any more
+            continue
+        now = expected.pop(key)
+        if _snapshot(line) != _snapshot(now):
+            diff.changed.append((line, now))
+    diff.new = list(expected.values())  # ad hoc never has any left over
+    return diff
+
+
+def apply_diff(db: Session, invoice: Invoice, diff: DraftDiff) -> None:
+    """Make a draft match its sources: drop gone lines, re-snapshot changed ones (their adjustment
+    goes too: it was a correction to the old numbers), add new ones. Unchanged lines are untouched."""
+    # Drop what the draft wouldn't take any more
+    for line in diff.gone:
+        invoice.lines.remove(line)
+    # Re-snapshot what changed
+    for line, now in diff.changed:
+        line.amount, line.description = now.amount, now.description
+        line.booking_start, line.booking_end = now.booking_start, now.booking_end
+        line.adjustment_amount = line.adjustment_percent = None
+    # Add what's new
+    invoice.lines.extend(diff.new)
     retotal(db, invoice)

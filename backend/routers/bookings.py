@@ -8,17 +8,19 @@
 import logging
 import os
 from datetime import UTC, date, datetime, timedelta
+
+from pydantic import AwareDatetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, tuple_
+from sqlalchemy import or_, select, tuple_
 
 from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
 from billing import billable, booking_amount, money
 from database import get_db, get_settings
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from gcal import SCOPES, get_calendar_service
-from models import Booking, BookingRequest, BookingSeries, BookingLink, BookingType, Tutor, FREQ_DAYS
+from models import Booking, BookingRequest, BookingSeries, BookingLink, BookingType, Invoice, InvoiceLine, Tutor, FREQ_DAYS
 from policy import (
     get_cancel_action,
     get_reschedule_action,
@@ -76,8 +78,8 @@ def get_booking_series(
 @router.get("/booking-series/{id}/occurrences", response_model=BookingSeriesOccurrencesResponse)
 def get_booking_series_occurrences(
     id: str,
-    time_min: datetime | None = Query(default=None),
-    time_max: datetime | None = Query(default=None),
+    time_min: AwareDatetime | None = Query(default=None),
+    time_max: AwareDatetime | None = Query(default=None),
     include_cancelled: bool = Query(default=False),
     order: str = Query(default="asc"),
     page_size: int = Query(default=PAGE_SIZE, ge=1, le=500),
@@ -145,8 +147,8 @@ def get_bookings(
     attendee_ids: list[int] = Query(default=[]), # facet scope
     payer_ids: list[int] = Query(default=[]), # no facet — the invoicing question, see apply_scope_filters
     unbilled: bool = Query(default=False), # main scope - branch
-    time_min: datetime | None = Query(default=None), # main scope - time
-    time_max: datetime | None = Query(default=None), # main scope - time
+    time_min: AwareDatetime | None = Query(default=None), # main scope - time
+    time_max: AwareDatetime | None = Query(default=None), # main scope - time
     include_cancelled: bool = Query(default=False), # facet scope
     order: str = Query(default="asc"),
     pending_only: bool = Query(default=False), # main scope - branch
@@ -285,13 +287,9 @@ def get_bookings(
         # reason (recurring-event expansion plus a post-expansion filter): "[a page] may include...
         # none at all, even if there are more events matching the query," alongside a valid
         # nextPageToken — an empty page with a cursor is a normal, expected shape here too.
-        # SQLite (tests only) drops tzinfo on read, so raw_materialized's start can come back naive
-        # while raw_virtual_bookings' is always built tz-aware — guard before comparing, same idiom
-        # used throughout booking_utils.py.
         raw_positions = []
         if raw_materialized:
-            raw_start = raw_materialized[-1].start
-            raw_positions.append((raw_start if raw_start.tzinfo else raw_start.replace(tzinfo=UTC), raw_materialized[-1].public_id))
+            raw_positions.append((raw_materialized[-1].start, raw_materialized[-1].public_id))
         if raw_virtual_bookings:
             raw_positions.append((raw_virtual_bookings[-1].start, raw_virtual_bookings[-1].id))
         cursor_start, cursor_id = min(raw_positions)
@@ -320,8 +318,8 @@ def list_bookings(
     booking_link_ids: list[int] = Query(default=[]),
     booking_type_ids: list[int] = Query(default=[]),
     attendee_ids: list[int] = Query(default=[]),
-    time_min: datetime | None = Query(default=None),
-    time_max: datetime | None = Query(default=None),
+    time_min: AwareDatetime | None = Query(default=None),
+    time_max: AwareDatetime | None = Query(default=None),
     include_cancelled: bool = Query(default=False),
     order: str = Query(default="asc"),
     pending_only: bool = Query(default=False),
@@ -511,7 +509,7 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
             local_end = booking_in.end.astimezone(BUSINESS_TZ)
             series = BookingSeries(
                 public_id=new_public_id,
-                **booking_in.model_dump(exclude={"start", "end", "timezone", "recur_until", "recur_count", "payer", "attendee"}),
+                **booking_in.model_dump(exclude={"start", "end", "recur_until", "recur_count", "payer", "attendee"}),
                 payer_id=payer.id,
                 attendee_id=attendee.id,
                 guest_reminder_phone=guest_reminder_phone,
@@ -581,11 +579,20 @@ def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), set
         raise HTTPException(status_code=500, detail="Booking failed, calendar event rolled back")
 
 
-def _require_not_finalized(booking: Booking) -> None:
+def _require_not_finalized(db: Session, booking: Booking) -> None:
     """409 if a finalized invoice bills this booking.
-    BUSINESS RULE: a billed session is locked until its invoice is voided."""
-    line = booking.invoice_line
-    if line is not None and line.invoice.status == "finalized":
+    BUSINESS RULE: a billed session is locked until its invoice is voided.
+
+    Locks the booking's row first (held until commit), then reads the invoice's status fresh. Finalize
+    locks the same row, so the two run one after the other: an edit can't pass this check and then
+    land after a finalize."""
+    db.refresh(booking, with_for_update=True)
+    status = db.scalar(
+        select(Invoice.status)
+        .join(InvoiceLine, InvoiceLine.invoice_id == Invoice.id)
+        .where(InvoiceLine.booking_id == booking.id)
+    )
+    if status == "finalized":
         raise HTTPException(status_code=409, detail="This session is on a finalized invoice. Void the invoice first")
 
 
@@ -594,7 +601,7 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
     Caller is responsible for all policy checks (status, notice window, is-rescheduling-allowed)
     before calling this. Helper assumes the booking is valid to reschedule."""
     # Guarded here rather than per-route, so all callers are covered (admin, manage-occurrence, request approval).
-    _require_not_finalized(db_booking)
+    _require_not_finalized(db, db_booking)
     require_link_not_archived(db_booking.booking_link)
     require_slot_in_schedule(db, db_booking.booking_link, booking_in.tutor_id, booking_in.start, booking_in.end)
 
@@ -609,9 +616,7 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
     # Rescheduling to the exact same slot is a no-op and almost certainly a misclick — reject it.
     # Overlapping its own old time is fine and deliberately allowed (a 15-min nudge); that's what
     # get_available_slots' exclude_booking_id is for.
-    _old_start = db_booking.start if db_booking.start.tzinfo else db_booking.start.replace(tzinfo=UTC)
-    _old_end = db_booking.end if db_booking.end.tzinfo else db_booking.end.replace(tzinfo=UTC)
-    if booking_in.start == _old_start and booking_in.end == _old_end:
+    if booking_in.start == db_booking.start and booking_in.end == db_booking.end:
         raise HTTPException(status_code=400, detail="New time is identical to the current booking time")
 
     is_series = db_booking.series_id is not None
@@ -835,7 +840,7 @@ def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(ge
     """Plain-column update: no-show flag, charge, kind label, governing link, policy.
     On a draft invoice the draft flags the change; on a finalized one it's refused (void first)."""
     db_booking = resolve_ref(ref, db, settings)
-    _require_not_finalized(db_booking)
+    _require_not_finalized(db, db_booking)
     _validate_link_and_type(booking_in.booking_link_id, booking_in.booking_type_id, db)
 
     # charge is calendar-only: a subscription's fee covers everything. Only a new or changed charge
@@ -901,7 +906,7 @@ def permanently_delete_booking(ref: str, cascade: bool = False, db: Session = De
 
     # Nothing on a finalized invoice is deleted, predecessors included
     for booking in [db_booking, *predecessors]:
-        _require_not_finalized(booking)
+        _require_not_finalized(db, booking)
 
     # Save all relationship-accessed values upfront before any op that could expire the session
     calendar_id = db_booking.tutor.calendar_id
@@ -1203,7 +1208,6 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
             booking_type_id=new_series.booking_type_id,
             **occurrence_policy(new_series),
             rate_id=new_series.rate_id,
-            timezone=booking_in.timezone,
             status="confirmed",
             payer_id=db_series.payer_id,
             attendee_id=db_series.attendee_id,
@@ -1299,7 +1303,7 @@ def _cancel_booking(db_booking: Booking, db: Session, service) -> Booking:
     """Cancel saga — calendar op + DB soft-delete + compensation on failure.
     Caller is responsible for all policy checks (status, notice window, is-cancellation-allowed)
     before calling this. Helper assumes the booking is valid to cancel."""
-    _require_not_finalized(db_booking)  # here so every cancel route is covered
+    _require_not_finalized(db, db_booking)  # here so every cancel route is covered
     # Save all relationship-accessed values upfront before any op that could expire the session
     calendar_id = db_booking.tutor.calendar_id
     event_id = db_booking.google_event_id
@@ -1389,8 +1393,7 @@ def cancel_booking_by_ref(ref: str, db: Session = Depends(get_db), settings=Depe
     db_booking = resolve_ref(ref, db, settings)
     if db_booking.status != "confirmed":
         raise HTTPException(status_code=400, detail="Only confirmed bookings can be cancelled")
-    booking_start_tz = db_booking.start if db_booking.start.tzinfo else db_booking.start.replace(tzinfo=UTC)
-    minutes_until = (booking_start_tz - datetime.now(UTC)).total_seconds() / 60
+    minutes_until = (db_booking.start - datetime.now(UTC)).total_seconds() / 60
     action = get_cancel_action(db_booking.booking_link, minutes_until)
     if action == 'blocked':
         raise HTTPException(status_code=400, detail="Cancellation is not currently available for this booking")
@@ -1410,8 +1413,7 @@ def reschedule_booking_by_ref(ref: str, booking_in: BookingReschedule, db: Sessi
     db_booking = resolve_ref(ref, db, settings)
     if db_booking.status != "confirmed":
         raise HTTPException(status_code=400, detail="Only confirmed bookings can be rescheduled")
-    booking_start_tz = db_booking.start if db_booking.start.tzinfo else db_booking.start.replace(tzinfo=UTC)
-    minutes_until = (booking_start_tz - datetime.now(UTC)).total_seconds() / 60
+    minutes_until = (db_booking.start - datetime.now(UTC)).total_seconds() / 60
     action = get_reschedule_action(db_booking.booking_link, minutes_until)
     if action == 'blocked':
         raise HTTPException(status_code=400, detail="Rescheduling is not currently available for this booking")
@@ -1421,7 +1423,6 @@ def reschedule_booking_by_ref(ref: str, booking_in: BookingReschedule, db: Sessi
             type='reschedule_occurrence',
             requested_start=booking_in.start,
             requested_end=booking_in.end,
-            requested_timezone=booking_in.timezone,
             requested_tutor_id=booking_in.tutor_id,
         )
         db.add(request)
@@ -1458,7 +1459,7 @@ def cancel_series_by_ref(ref: str, db: Session = Depends(get_db), settings=Depen
         .first()
     )
     minutes_until = (
-        (next_booking.start if next_booking.start.tzinfo else next_booking.start.replace(tzinfo=UTC)) - datetime.now(UTC)
+        next_booking.start - datetime.now(UTC)
     ).total_seconds() / 60 if next_booking else float('inf')
     action = get_cancel_action(db_series.booking_link, minutes_until)
     if action == 'blocked':
@@ -1491,7 +1492,7 @@ def reschedule_series_by_ref(ref: str, booking_in: BookingReschedule, db: Sessio
         .first()
     )
     minutes_until = (
-        (next_booking.start if next_booking.start.tzinfo else next_booking.start.replace(tzinfo=UTC)) - datetime.now(UTC)
+        next_booking.start - datetime.now(UTC)
     ).total_seconds() / 60 if next_booking else float('inf')
     action = get_reschedule_action(db_series.booking_link, minutes_until)
     if action == 'blocked':
@@ -1502,7 +1503,6 @@ def reschedule_series_by_ref(ref: str, booking_in: BookingReschedule, db: Sessio
             type='reschedule_series',
             requested_start=booking_in.start,
             requested_end=booking_in.end,
-            requested_timezone=booking_in.timezone,
             requested_tutor_id=booking_in.tutor_id,
         )
         db.add(request)
@@ -1530,13 +1530,10 @@ def approve_pending_request(request_id: int, db: Session = Depends(get_db), sett
     if db_request.type == 'cancel_occurrence':
         return _cancel_booking(db_request.booking, db, service)
     elif db_request.type == 'reschedule_occurrence':
-        # requested_start/end are UTC-aware (DateTime(timezone=True)). _convert_to_utc sees dt.tzinfo is not
-        # None and calls .astimezone(utc) — no-op. requested_timezone preserved for display/email only.
         booking_in = BookingReschedule(
             tutor_id=db_request.requested_tutor_id,
             start=db_request.requested_start,
             end=db_request.requested_end,
-            timezone=db_request.requested_timezone,
         )
         return _reschedule_booking(db_request.booking, booking_in, db, service)
     elif db_request.type == 'cancel_series':
@@ -1548,7 +1545,6 @@ def approve_pending_request(request_id: int, db: Session = Depends(get_db), sett
             tutor_id=db_request.requested_tutor_id,
             start=db_request.requested_start,
             end=db_request.requested_end,
-            timezone=db_request.requested_timezone,
         )
         return _reschedule_series(db_request.series, booking_in, db, service, settings)
     else:

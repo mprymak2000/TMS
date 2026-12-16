@@ -8,7 +8,7 @@ independence, deviation holes, and finite-vs-infinite series distinction.
 Setup strategy: tutors/schedules/booking_links are created via the HTTP client
 (same as other test files). BookingSeries and Booking rows that need precise
 schema control (e.g. exact dtstart/dtend, including midnight-crossing cases)
-are inserted directly via a db session that shares the same SQLite file as the client.
+are inserted directly via a db session on the same test database as the client.
 
 June 2099 starts on a Monday: 2099-06-07=Sun, 2099-06-08=Mon, 2099-06-10=Wed.
 """
@@ -18,15 +18,9 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
+from conftest import TestingSessionLocal as _TestingSessionLocal
 from models import Booking, BookingSeries, Contact, Settings
-
-# ── Shared DB session (same file as conftest.py client fixture) ───────────────
-
-_engine = create_engine("sqlite:///./test.db", connect_args={"check_same_thread": False})
-_TestingSessionLocal = sessionmaker(bind=_engine)
 
 MON = date(2099, 6, 8)   # Monday  (weekday=0)
 SUN = date(2099, 6, 7)   # Sunday  (weekday=6)
@@ -61,8 +55,8 @@ def _has_start(slots: list, d: date, h: int, m: int = 0) -> bool:
 
 @pytest.fixture
 def db(client):
-    """Direct ORM session on the same SQLite file. Depends on client so
-    create_all runs before we insert anything."""
+    """Direct ORM session on the same test database. Depends on client so the Settings row
+    exists before we insert anything."""
     session = _TestingSessionLocal()
     try:
         yield session
@@ -144,7 +138,6 @@ def _insert_booking(db, tutor_id: int, booking_link_id: int,
         tutor_id=tutor_id, booking_link_id=booking_link_id,
         start=start, end=end,
         google_event_id=str(uuid4()), status=status,
-        timezone="UTC",
         payer_id=contact.id, attendee_id=contact.id,
     )
     db.add(b)

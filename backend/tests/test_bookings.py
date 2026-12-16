@@ -63,9 +63,8 @@ booking_link_recurring_strict_notice = {
 booking_payload = {
     "tutor_id": None,
     "booking_link_id": None,
-    "start": "2099-06-10T16:00:00",
-    "end": "2099-06-10T17:30:00",
-    "timezone": "America/New_York",
+    "start": "2099-06-10T16:00:00-04:00",
+    "end": "2099-06-10T17:30:00-04:00",
     # No attendee block: the payer is booking for themselves, so both FKs land on one contact.
     "payer": {
         "first_name": "Test",
@@ -77,9 +76,8 @@ booking_payload = {
 
 reschedule_payload = {
     "tutor_id": None,
-    "start": "2099-08-10T16:00:00",
-    "end": "2099-08-10T17:30:00",
-    "timezone": "America/New_York",
+    "start": "2099-08-10T16:00:00-04:00",
+    "end": "2099-08-10T17:30:00-04:00",
 }
 
 MOCK_EVENT_ID = "google_event_abc123"
@@ -292,7 +290,7 @@ def test_create_booking_no_phone_is_allowed(client):
 def test_create_booking_end_before_start(client):
     tutor, booking_link = setup_standalone(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-10T17:30:00", "end": "2099-06-10T16:00:00"}
+               "start": "2099-06-10T17:30:00-04:00", "end": "2099-06-10T16:00:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         assert client.post("/bookings/", json=payload).status_code == 422
 
@@ -300,7 +298,7 @@ def test_create_booking_end_before_start(client):
 def test_create_booking_in_past(client):
     tutor, booking_link = setup_standalone(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2020-01-01T10:00:00", "end": "2020-01-01T11:30:00"}
+               "start": "2020-01-01T10:00:00-05:00", "end": "2020-01-01T11:30:00-05:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         assert client.post("/bookings/", json=payload).status_code == 422
 
@@ -354,7 +352,7 @@ def test_pending_only_ignores_time_range_params(client):
         created = client.post("/bookings/", json=payload).json()
         client.post(f"/bookings/manage-occurrence/{created['id']}/cancel")
 
-    items = client.get("/bookings/?pending_only=true&time_min=2099-01-01T00:00:00&time_max=2000-01-01T00:00:00").json()["items"]
+    items = client.get("/bookings/?pending_only=true&time_min=2099-01-01T00:00:00Z&time_max=2000-01-01T00:00:00Z").json()["items"]
     assert len(items) == 1
     assert items[0]["request"]["type"] == "cancel_occurrence"
 
@@ -367,8 +365,8 @@ def test_pending_only_has_more_and_page_size(client):
                 **booking_payload,
                 "tutor_id": tutor["id"],
                 "booking_link_id": booking_link["id"],
-                "start": f"2099-06-{10 + i:02d}T16:00:00",
-                "end": f"2099-06-{10 + i:02d}T17:00:00",
+                "start": f"2099-06-{10 + i:02d}T16:00:00-04:00",
+                "end": f"2099-06-{10 + i:02d}T17:00:00-04:00",
             }
             created = client.post("/bookings/", json=payload).json()
             client.post(f"/bookings/manage-occurrence/{created['id']}/cancel")
@@ -777,7 +775,7 @@ def test_my_bookings_upcoming_merges_real_and_virtual(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    response = client.get(f"/bookings/?time_min=2099-01-01T00:00:00&page=1")
+    response = client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z&page=1")
     assert response.status_code == 200
     items = response.json()["items"]
     assert len(items) >= 2  # occurrence 1 (real) + at least one virtual occurrence
@@ -792,13 +790,13 @@ def test_bookings_filter_by_attendee(client):
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     # different time to avoid the same-tutor overlap conflict check, not just a different attendee
     other_payload = {**payload, "payer": {**payload["payer"], "email": "someone-else@example.com"},
-                     "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"}
+                     "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json=payload)
         other = client.post("/bookings/", json=other_payload).json()
 
     items = client.get(
-        f"/bookings/?attendee_ids={other['attendee']['id']}&time_min=2099-01-01T00:00:00"
+        f"/bookings/?attendee_ids={other['attendee']['id']}&time_min=2099-01-01T00:00:00Z"
     ).json()["items"]
     assert len(items) == 1
     assert items[0]["payer"]["email"] == "someone-else@example.com"
@@ -810,11 +808,11 @@ def test_my_bookings_no_email_shows_everyone(client):
     tutor, booking_link = setup_recurring(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     other_payload = {**payload, "payer": {**payload["payer"], "email": "someone-else@example.com"},
-                     "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}
+                     "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json=payload)
         client.post("/bookings/", json=other_payload)
-    items = client.get("/bookings/?time_min=2099-01-01T00:00:00").json()["items"]
+    items = client.get("/bookings/?time_min=2099-01-01T00:00:00Z").json()["items"]
     emails = {i["payer"]["email"] for i in items}
     assert "alex@example.com" in emails
     assert "someone-else@example.com" in emails
@@ -830,13 +828,13 @@ def test_my_bookings_tutor_ids_filters_scope(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_standalone, "slug": "one-off-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
-    items = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&time_min=2099-01-01T00:00:00").json()["items"]
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
+    items = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&time_min=2099-01-01T00:00:00Z").json()["items"]
     assert len(items) == 1
     assert items[0]["tutor_id"] == tutor_a["id"]
 
     # multi-value: both tutors requested at once returns both bookings
-    items = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00").json()["items"]
+    items = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00Z").json()["items"]
     assert {i["tutor_id"] for i in items} == {tutor_a["id"], tutor_b["id"]}
 
 
@@ -849,12 +847,12 @@ def test_my_bookings_booking_link_ids_filters_scope(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_standalone, "slug": "one-off-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
-    items = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&time_min=2099-01-01T00:00:00").json()["items"]
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
+    items = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&time_min=2099-01-01T00:00:00Z").json()["items"]
     assert len(items) == 1
     assert items[0]["booking_link_id"] == booking_link_a["id"]
 
-    items = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&booking_link_ids={booking_link_b['id']}&time_min=2099-01-01T00:00:00").json()["items"]
+    items = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&booking_link_ids={booking_link_b['id']}&time_min=2099-01-01T00:00:00Z").json()["items"]
     assert {i["booking_link_id"] for i in items} == {booking_link_a["id"], booking_link_b["id"]}
 
 
@@ -886,7 +884,7 @@ def test_my_bookings_never_writes_to_db(client):
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
-        client.get(f"/bookings/?time_min=2099-01-01T00:00:00&page=3")
+        client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z&page=3")
     all_bookings = _all_bookings()
     assert len(all_bookings) == 1  # only the real occurrence 1 — nothing materialized by browsing
 
@@ -917,7 +915,7 @@ def test_my_bookings_time_max_stops_virtual_generation(client):
         created = client.post("/bookings/", json=payload).json()
 
     # weekly occurrences land on 06-10 (real), 06-17, 06-24, 07-01, ... — time_max cuts off after 06-24
-    items = client.get(f"/bookings/?time_max=2099-06-24T23:59:59").json()["items"]
+    items = client.get(f"/bookings/?time_max=2099-06-24T23:59:59Z").json()["items"]
     assert len(items) == 3
     assert items[-1]["start"].startswith("2099-06-24")
 
@@ -934,7 +932,7 @@ def test_my_bookings_bounded_range_paginates_with_total_count(client):
         created = client.post("/bookings/", json=payload).json()
 
     # weekly from 06-10 through 08-26 = 12 occurrences, more than PAGE_SIZE
-    base = f"/bookings/pages?time_min=2099-06-01T00:00:00&time_max=2099-08-26T23:59:59&page_size={PAGE_SIZE}"
+    base = f"/bookings/pages?time_min=2099-06-01T00:00:00Z&time_max=2099-08-26T23:59:59Z&page_size={PAGE_SIZE}"
     page1 = client.get(f"{base}&page=1").json()
     assert page1["total"] == 12
     items1 = page1["items"]
@@ -959,7 +957,7 @@ def test_my_bookings_time_max_only_still_gets_total_count(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    response = client.get(f"/bookings/pages?time_max=2099-08-26T23:59:59&page=1&page_size={PAGE_SIZE}").json()
+    response = client.get(f"/bookings/pages?time_max=2099-08-26T23:59:59Z&page=1&page_size={PAGE_SIZE}").json()
     assert response["total"] == 12
     assert len(response["items"]) == PAGE_SIZE
 
@@ -972,7 +970,7 @@ def test_my_bookings_default_page_size_returns_all_in_one_page(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    response = client.get(f"/bookings/pages?time_max=2099-08-26T23:59:59&page=1").json()
+    response = client.get(f"/bookings/pages?time_max=2099-08-26T23:59:59Z&page=1").json()
     assert response["total"] == 12
     assert response["page_size"] == DEFAULT_PAGE_SIZE
     assert len(response["items"]) == 12
@@ -991,7 +989,7 @@ def test_my_bookings_unbounded_has_no_total(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json=payload)
 
-    response = client.get("/bookings/pages?time_min=2099-01-01T00:00:00").json()
+    response = client.get("/bookings/pages?time_min=2099-01-01T00:00:00Z").json()
     assert response["total"] is None
 
 
@@ -1000,12 +998,12 @@ def test_my_bookings_time_min_narrows_real_rows(client):
     since the floor used to be hardcoded to 'now'."""
     tutor, booking_link = setup_standalone(client)
     early_payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
-    late_payload = {**early_payload, "start": "2099-08-10T16:00:00", "end": "2099-08-10T17:30:00"}
+    late_payload = {**early_payload, "start": "2099-08-10T16:00:00-04:00", "end": "2099-08-10T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         early = client.post("/bookings/", json=early_payload).json()
         late = client.post("/bookings/", json=late_payload).json()
 
-    items = client.get(f"/bookings/?time_min=2099-07-01T00:00:00").json()["items"]
+    items = client.get(f"/bookings/?time_min=2099-07-01T00:00:00Z").json()["items"]
     ids = [i["id"] for i in items]
     assert early["id"] not in ids
     assert late["id"] in ids
@@ -1026,8 +1024,8 @@ def test_my_bookings_order_desc_paginates_from_most_recent(client):
                 **booking_payload,
                 "tutor_id": tutor["id"],
                 "booking_link_id": booking_link["id"],
-                "start": f"2099-06-{10 + i:02d}T16:00:00",
-                "end": f"2099-06-{10 + i:02d}T17:00:00",
+                "start": f"2099-06-{10 + i:02d}T16:00:00-04:00",
+                "end": f"2099-06-{10 + i:02d}T17:00:00-04:00",
             }
             created_ids.append(client.post("/bookings/", json=payload).json()["id"])
 
@@ -1080,10 +1078,10 @@ def test_rescheduled_occurrence_not_double_counted(client):
 
         # occurrence 2 (06-17, 16:00 America/New_York = 20:00 UTC) is virtual until acted on by ref
         ref = f"{series_id}:{int(datetime(2099, 6, 17, 20, 0, tzinfo=UTC).timestamp())}"
-        reschedule_body = {**reschedule_payload, "tutor_id": tutor["id"], "start": "2099-06-18T16:00:00", "end": "2099-06-18T17:30:00"}
+        reschedule_body = {**reschedule_payload, "tutor_id": tutor["id"], "start": "2099-06-18T16:00:00-04:00", "end": "2099-06-18T17:30:00-04:00"}
         rescheduled = client.post(f"/bookings/{ref}/reschedule", json=reschedule_body).json()
 
-        items = client.get(f"/bookings/?time_min=2099-01-01T00:00:00").json()["items"]
+        items = client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z").json()["items"]
 
     starts = [i["start"] for i in items]
     ids = [i["id"] for i in items]
@@ -1287,12 +1285,8 @@ def test_approve_already_processed(client):
 def _next_occurrence_ref(first_booking: dict) -> str:
     """Given occurrence 1's response, build the ref for occurrence 2 (7 days later) —
     a genuinely virtual occurrence, since indefinite series only materialize occurrence 1
-    at creation time. Booking.start is always UTC, but SQLite doesn't preserve tz-awareness,
-    so the parsed value may come back naive — treat it as UTC explicitly rather than let
-    .astimezone() assume the system's local timezone."""
+    at creation time."""
     start = datetime.fromisoformat(first_booking["start"])
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=UTC)
     next_start = start + timedelta(days=7)
     return f"{first_booking['series_id']}:{int(next_start.timestamp())}"
 
@@ -1482,7 +1476,7 @@ def test_get_booking_series_attendee_filter(client):
     booking_link = client.post("/booking_links/", json={**booking_link_recurring, "availability": availability}).json()
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     other_payload = {**payload, "payer": {**payload["payer"], "email": "someone-else@example.com"},
-                     "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}
+                     "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json=payload)
         other = client.post("/bookings/", json=other_payload).json()
@@ -1501,7 +1495,7 @@ def test_get_booking_series_tutor_ids_filters_scope(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_recurring, "slug": "tutoring-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created_a = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]}).json()
-        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}).json()
+        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}).json()
 
     items = client.get(f"/bookings/booking-series?tutor_ids={tutor_a['id']}").json()["items"]
     assert len(items) == 1
@@ -1521,7 +1515,7 @@ def test_get_booking_series_booking_link_ids_filters_scope(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_recurring, "slug": "tutoring-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created_a = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]}).json()
-        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}).json()
+        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}).json()
 
     items = client.get(f"/bookings/booking-series?booking_link_ids={booking_link_a['id']}").json()["items"]
     assert len(items) == 1
@@ -1537,7 +1531,7 @@ def test_booking_series_occurrences_upcoming_merges_real_and_virtual(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    response = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00&page=1")
+    response = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00Z&page=1")
     assert response.status_code == 200
     items = response.json()["items"]
     assert len(items) >= 2  # occurrence 1 (real) + at least one virtual occurrence
@@ -1551,7 +1545,7 @@ def test_booking_series_occurrences_never_writes_to_db(client):
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
-        client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00&page=3")
+        client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00Z&page=3")
     all_bookings = _all_bookings()
     assert len(all_bookings) == 1  # only the real occurrence 1 — nothing materialized by browsing
 
@@ -1593,12 +1587,12 @@ def test_booking_series_occurrences_excludes_other_series(client):
     booking_link = client.post("/booking_links/", json={**booking_link_recurring, "availability": availability}).json()
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     other_payload = {**payload, "payer": {**payload["payer"], "email": "someone-else@example.com"},
-                     "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}
+                     "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
         other_created = client.post("/bookings/", json=other_payload).json()
 
-    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00").json()["items"]
+    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-01-01T00:00:00Z").json()["items"]
     ids = [i["id"] for i in items]
     assert created["id"] in ids
     assert other_created["id"] not in ids
@@ -1627,7 +1621,7 @@ def test_booking_series_occurrences_time_max_stops_virtual_generation(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_max=2099-06-24T23:59:59").json()["items"]
+    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_max=2099-06-24T23:59:59Z").json()["items"]
     assert len(items) == 3
     assert items[-1]["start"].startswith("2099-06-24")
 
@@ -1639,7 +1633,7 @@ def test_booking_series_occurrences_bounded_range_paginates_with_cursor(client):
         created = client.post("/bookings/", json=payload).json()
 
     # weekly from 06-10 through 08-26 = 12 occurrences, more than PAGE_SIZE (10)
-    base = f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-06-01T00:00:00&time_max=2099-08-26T23:59:59"
+    base = f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-06-01T00:00:00Z&time_max=2099-08-26T23:59:59Z"
     page1 = client.get(base).json()
     assert len(page1["items"]) == 10
     assert page1["next_cursor"] is not None
@@ -1656,7 +1650,7 @@ def test_booking_series_occurrences_time_min_narrows(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
-    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-06-15T00:00:00").json()["items"]
+    items = client.get(f"/bookings/booking-series/{created['series_id']}/occurrences?time_min=2099-06-15T00:00:00Z").json()["items"]
     ids = [i["id"] for i in items]
     starts = [i["start"] for i in items]
     assert created["id"] not in ids  # occurrence 1 (06-10) excluded, before time_min
@@ -1679,9 +1673,9 @@ def test_list_bookings_facets_self_exclusion(client):
                                         "payer": {"first_name": "Alice", "last_name": "Smith", "email": "alice@example.com", "phone": "555-0001"}})
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"],
                                         "payer": {"first_name": "Bob", "last_name": "Jones", "email": "bob@example.com", "phone": "555-0002"},
-                                        "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+                                        "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
-    body = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&time_min=2099-01-01T00:00:00").json()
+    body = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&time_min=2099-01-01T00:00:00Z").json()
     tutor_ids_in_facets = {t["id"] for t in body["facets"]["tutors"]}
     assert tutor_ids_in_facets == {tutor_a["id"], tutor_b["id"]}  # self-exclusion: both still shown
 
@@ -1701,10 +1695,10 @@ def test_list_bookings_attendee_filter_does_not_cross_match(client):
                                                 "payer": {"first_name": "John", "last_name": "Smith", "email": "jsmith@example.com", "phone": "555-0001"}}).json()
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
                                         "payer": {"first_name": "John", "last_name": "Doe", "email": "jdoe@example.com", "phone": "555-0002"},
-                                        "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+                                        "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
     items = client.get(
-        f"/bookings/?attendee_ids={smith['attendee']['id']}&time_min=2099-01-01T00:00:00"
+        f"/bookings/?attendee_ids={smith['attendee']['id']}&time_min=2099-01-01T00:00:00Z"
     ).json()["items"]
     assert len(items) == 1
     assert items[0]["payer"]["last_name"] == "Smith"
@@ -1721,9 +1715,9 @@ def test_list_bookings_facets_exclude_options_with_no_matches_in_window(client):
     booking_link_out = client.post("/booking_links/", json={**booking_link_standalone, "slug": "outside-et", "availability": availability_out}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_in["id"], "booking_link_id": booking_link_in["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_out["id"], "booking_link_id": booking_link_out["id"], "start": "2099-12-25T16:00:00", "end": "2099-12-25T17:00:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_out["id"], "booking_link_id": booking_link_out["id"], "start": "2099-12-25T16:00:00-04:00", "end": "2099-12-25T17:00:00-04:00"})
 
-    body = client.get("/bookings/?time_min=2099-01-01T00:00:00&time_max=2099-08-01T00:00:00").json()
+    body = client.get("/bookings/?time_min=2099-01-01T00:00:00Z&time_max=2099-08-01T00:00:00Z").json()
     tutor_ids_in_facets = {t["id"] for t in body["facets"]["tutors"]}
     assert tutor_ids_in_facets == {tutor_in["id"]}
 
@@ -1739,7 +1733,7 @@ def test_pending_only_facets_self_exclusion(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created_a = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]}).json()
         client.post(f"/bookings/manage-occurrence/{created_a['id']}/cancel")
-        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"}).json()
+        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"}).json()
         client.post(f"/bookings/manage-occurrence/{created_b['id']}/cancel")
 
     body = client.get(f"/bookings/?pending_only=true&tutor_ids={tutor_a['id']}").json()
@@ -1757,7 +1751,7 @@ def test_get_booking_series_facets_self_exclusion(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_recurring, "slug": "tutoring-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"})
 
     body = client.get(f"/bookings/booking-series?tutor_ids={tutor_a['id']}").json()
     tutor_ids_in_facets = {t["id"] for t in body["facets"]["tutors"]}
@@ -1776,7 +1770,7 @@ def test_get_booking_series_facets_exclude_cancelled_series(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_recurring, "slug": "tutoring-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"}).json()
+        created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"}).json()
         client.delete(f"/bookings/booking-series/{created_b['series_id']}")
 
     body = client.get("/bookings/booking-series").json()
@@ -1795,9 +1789,9 @@ def test_list_bookings_facets_keep_selected_tutor_with_zero_matches(client):
     booking_link_b = client.post("/booking_links/", json={**booking_link_standalone, "slug": "one-off-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
-    body = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&booking_link_ids={booking_link_b['id']}&time_min=2099-01-01T00:00:00").json()
+    body = client.get(f"/bookings/?tutor_ids={tutor_a['id']}&booking_link_ids={booking_link_b['id']}&time_min=2099-01-01T00:00:00Z").json()
     assert body["items"] == []
     tutor_ids_in_facets = {t["id"] for t in body["facets"]["tutors"]}
     assert tutor_a["id"] in tutor_ids_in_facets
@@ -1814,9 +1808,9 @@ def test_list_bookings_facets_keep_selected_booking_link_with_zero_matches(clien
     booking_link_b = client.post("/booking_links/", json={**booking_link_standalone, "slug": "one-off-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
-    body = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00").json()
+    body = client.get(f"/bookings/?booking_link_ids={booking_link_a['id']}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00Z").json()
     assert body["items"] == []
     booking_link_ids_in_facets = {e["id"] for e in body["facets"]["booking_links"]}
     assert booking_link_a["id"] in booking_link_ids_in_facets
@@ -1835,10 +1829,10 @@ def test_list_bookings_facets_keep_selected_attendee_with_zero_matches(client):
                                                 "payer": {"first_name": "Alice", "last_name": "Smith", "email": "alice@example.com", "phone": "555-0001"}}).json()
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"],
                                         "payer": {"first_name": "Bob", "last_name": "Jones", "email": "bob@example.com", "phone": "555-0002"},
-                                        "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+                                        "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
     alice_id = alice["attendee"]["id"]
-    body = client.get(f"/bookings/?attendee_ids={alice_id}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00").json()
+    body = client.get(f"/bookings/?attendee_ids={alice_id}&tutor_ids={tutor_b['id']}&time_min=2099-01-01T00:00:00Z").json()
     assert body["items"] == []
     assert alice_id in {a["id"] for a in body["facets"]["attendees"]}
 
@@ -1854,7 +1848,7 @@ def test_get_booking_series_facets_keep_selected_tutor_with_zero_matches(client)
     booking_link_b = client.post("/booking_links/", json={**booking_link_recurring, "slug": "tutoring-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:30:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:30:00-04:00"})
 
     body = client.get(f"/bookings/booking-series?tutor_ids={tutor_a['id']}&booking_link_ids={booking_link_b['id']}").json()
     assert body["items"] == []
@@ -1870,13 +1864,13 @@ def test_cursor_pagination_no_duplicates_no_gaps(client):
         for day in range(10, 15):  # 5 bookings, 2099-06-10 through 2099-06-14
             client.post("/bookings/", json={
                 **booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-                "start": f"2099-06-{day:02d}T16:00:00", "end": f"2099-06-{day:02d}T17:00:00",
+                "start": f"2099-06-{day:02d}T16:00:00-04:00", "end": f"2099-06-{day:02d}T17:00:00-04:00",
             })
 
     seen_ids = []
     cursor = None
     for _ in range(10):  # generous cap so a bug can't spin the test loop forever
-        url = f"/bookings/?time_min=2099-01-01T00:00:00&page_size=2"
+        url = f"/bookings/?time_min=2099-01-01T00:00:00Z&page_size=2"
         if cursor:
             url += f"&cursor={cursor}"
         body = client.get(url).json()
@@ -1902,11 +1896,11 @@ def test_cursor_tiebreak_same_start_time(client):
         created_a = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"]}).json()
         created_b = client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_b["id"], "booking_link_id": booking_link_b["id"]}).json()
 
-    page1 = client.get("/bookings/?time_min=2099-01-01T00:00:00&page_size=1").json()
+    page1 = client.get("/bookings/?time_min=2099-01-01T00:00:00Z&page_size=1").json()
     assert len(page1["items"]) == 1
     assert page1["next_cursor"] is not None
 
-    page2 = client.get(f"/bookings/?time_min=2099-01-01T00:00:00&page_size=1&cursor={page1['next_cursor']}").json()
+    page2 = client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z&page_size=1&cursor={page1['next_cursor']}").json()
     assert len(page2["items"]) == 1
     assert page2["next_cursor"] is None
 
@@ -1924,14 +1918,14 @@ def test_cursor_rejected_when_filters_change(client):
     booking_link_a = client.post("/booking_links/", json={**booking_link_standalone, "availability": availability_a}).json()
     booking_link_b = client.post("/booking_links/", json={**booking_link_standalone, "slug": "one-off-session-b", "availability": availability_b}).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"], "start": "2099-06-10T16:00:00", "end": "2099-06-10T17:00:00"})
-        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"], "start": "2099-06-11T16:00:00", "end": "2099-06-11T17:00:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"], "start": "2099-06-10T16:00:00-04:00", "end": "2099-06-10T17:00:00-04:00"})
+        client.post("/bookings/", json={**booking_payload, "tutor_id": tutor_a["id"], "booking_link_id": booking_link_a["id"], "start": "2099-06-11T16:00:00-04:00", "end": "2099-06-11T17:00:00-04:00"})
 
-    page1 = client.get(f"/bookings/?time_min=2099-01-01T00:00:00&tutor_ids={tutor_a['id']}&page_size=1").json()
+    page1 = client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z&tutor_ids={tutor_a['id']}&page_size=1").json()
     cursor = page1["next_cursor"]
     assert cursor is not None
 
-    mismatched = client.get(f"/bookings/?time_min=2099-01-01T00:00:00&tutor_ids={tutor_b['id']}&page_size=1&cursor={cursor}")
+    mismatched = client.get(f"/bookings/?time_min=2099-01-01T00:00:00Z&tutor_ids={tutor_b['id']}&page_size=1&cursor={cursor}")
     assert mismatched.status_code == 400
 
 
@@ -1966,7 +1960,7 @@ def test_wide_window_does_not_trigger_unbounded_walk(client):
         client.post("/bookings/", json=payload)
 
     start = time.time()
-    response = client.get("/bookings/?time_min=2000-01-01T00:00:00&time_max=2099-12-31T23:59:59&page_size=5")
+    response = client.get("/bookings/?time_min=2000-01-01T00:00:00Z&time_max=2099-12-31T23:59:59Z&page_size=5")
     elapsed = time.time() - start
 
     assert response.status_code == 200
@@ -2006,7 +2000,7 @@ def test_available_slots_excludes_booking_being_rescheduled(client):
     }).json()
     # timezone=UTC so the payload's wall-clock time is also the stored UTC time
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": f"{_MONDAY}T10:30:00", "end": f"{_MONDAY}T12:00:00", "timezone": "UTC"}
+               "start": f"{_MONDAY}T10:30:00Z", "end": f"{_MONDAY}T12:00:00Z"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
@@ -2040,9 +2034,7 @@ def test_reschedule_to_identical_slot_rejected(client):
         response = client.post(f"/bookings/{created['id']}/reschedule", json={
             "tutor_id": tutor["id"],
             "start": booking_payload["start"],
-            "end": booking_payload["end"],
-            "timezone": booking_payload["timezone"],
-        })
+            "end": booking_payload["end"],        })
     assert response.status_code == 400
 
 
@@ -2054,10 +2046,8 @@ def test_reschedule_overlapping_own_slot_allowed(client):
         created = client.post("/bookings/", json=payload).json()
         response = client.post(f"/bookings/{created['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-06-10T16:15:00",
-            "end": "2099-06-10T17:45:00",
-            "timezone": booking_payload["timezone"],
-        })
+            "start": "2099-06-10T16:15:00-04:00",
+            "end": "2099-06-10T17:45:00-04:00",        })
     assert response.status_code == 200
 
 
@@ -2070,10 +2060,8 @@ def test_reschedule_series_to_identical_pattern_rejected(client):
         # a different date, but same weekday and same time-of-day — still the same pattern
         response = client.post(f"/bookings/booking-series/{created['series_id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-06-17T16:00:00",
-            "end": "2099-06-17T17:30:00",
-            "timezone": booking_payload["timezone"],
-        })
+            "start": "2099-06-17T16:00:00-04:00",
+            "end": "2099-06-17T17:30:00-04:00",        })
     assert response.status_code == 400
 
 
@@ -2086,7 +2074,7 @@ def test_available_slots_opens_band_for_single_occurrence_of_infinite_series(cli
         **booking_link_recurring, "interval_minutes": 30, "availability": availability,
     }).json()
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": f"{_MONDAY}T10:30:00", "end": f"{_MONDAY}T12:00:00", "timezone": "UTC"}
+               "start": f"{_MONDAY}T10:30:00Z", "end": f"{_MONDAY}T12:00:00Z"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
@@ -2115,7 +2103,7 @@ def test_available_slots_withholds_series_own_pattern(client):
         **booking_link_recurring, "interval_minutes": 30, "availability": availability,
     }).json()
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": f"{_MONDAY}T10:30:00", "end": f"{_MONDAY}T12:00:00", "timezone": "UTC"}
+               "start": f"{_MONDAY}T10:30:00Z", "end": f"{_MONDAY}T12:00:00Z"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
 
@@ -2170,9 +2158,7 @@ def test_reschedule_series_count_excludes_rescheduled_originals(client):
         # move #6 to well after the last scheduled occurrence
         client.post(f"/bookings/{occurrences[5]['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-12-08T16:00:00", "end": "2099-12-08T17:30:00",
-            "timezone": booking_payload["timezone"],
-        })
+            "start": "2099-12-08T16:00:00-05:00", "end": "2099-12-08T17:30:00-05:00",        })
 
     # deliver the first six slots: 1-5 confirmed, plus #6's soft-deleted original
     with TestingSessionLocal() as db:
@@ -2206,9 +2192,7 @@ def test_reschedule_series_drops_future_exceptions_but_keeps_past_ones(client):
         # 6 weekly occurrences run 6/10–7/15, so 7/22 is the same weekday and past the last one
         moved = client.post(f"/bookings/{occurrences[1]['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-07-22T16:00:00", "end": "2099-07-22T17:30:00",
-            "timezone": booking_payload["timezone"],
-        }).json()
+            "start": "2099-07-22T16:00:00-04:00", "end": "2099-07-22T17:30:00-04:00",        }).json()
 
     # push occurrence 1 into the past so there's a pre-pivot row to survive
     with TestingSessionLocal() as db:
@@ -2244,9 +2228,7 @@ def test_reschedule_series_count_when_an_occurrence_moved_inside_the_window(clie
         # #5 (7/8) -> 7/19, which sits between #6 (7/15) and #7 (7/22)
         moved = client.post(f"/bookings/{occurrences[4]['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-07-19T16:00:00", "end": "2099-07-19T17:30:00",
-            "timezone": booking_payload["timezone"],
-        }).json()
+            "start": "2099-07-19T16:00:00-04:00", "end": "2099-07-19T17:30:00-04:00",        }).json()
 
     # deliver the first three only
     with TestingSessionLocal() as db:
@@ -2293,7 +2275,7 @@ def test_create_booking_rejects_a_slot_outside_the_schedule(client):
     tutor, booking_link = _narrow_schedule_link(client)
     # 2099-06-13 is a Saturday; the tutor only works Wednesdays
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-13T10:00:00", "end": "2099-06-13T11:30:00"}
+               "start": "2099-06-13T10:00:00-04:00", "end": "2099-06-13T11:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post("/bookings/", json=payload)
     assert response.status_code == 400
@@ -2305,7 +2287,7 @@ def test_create_booking_rejects_a_slot_that_runs_past_the_schedule_end(client):
     """Right weekday, starts inside the window, but ends after it — containment, not just overlap."""
     tutor, booking_link = _narrow_schedule_link(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-10T16:00:00", "end": "2099-06-10T17:30:00"}  # Wed, 17:30 > 17:00
+               "start": "2099-06-10T16:00:00-04:00", "end": "2099-06-10T17:30:00-04:00"}  # Wed, 17:30 > 17:00
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post("/bookings/", json=payload)
     assert response.status_code == 400
@@ -2314,7 +2296,7 @@ def test_create_booking_rejects_a_slot_that_runs_past_the_schedule_end(client):
 def test_create_booking_accepts_a_slot_inside_the_schedule(client):
     tutor, booking_link = _narrow_schedule_link(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-10T14:00:00", "end": "2099-06-10T15:30:00"}  # Wed, inside 09:00-17:00
+               "start": "2099-06-10T14:00:00-04:00", "end": "2099-06-10T15:30:00-04:00"}  # Wed, inside 09:00-17:00
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post("/bookings/", json=payload)
     assert response.status_code == 201
@@ -2324,13 +2306,12 @@ def test_reschedule_rejects_a_slot_outside_the_schedule(client):
     """Same hole on the move path — rescheduling to 3am bypasses availability exactly like creating there."""
     tutor, booking_link = _narrow_schedule_link(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-10T14:00:00", "end": "2099-06-10T15:30:00"}
+               "start": "2099-06-10T14:00:00-04:00", "end": "2099-06-10T15:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
         response = client.post(f"/bookings/{created['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-06-17T03:00:00", "end": "2099-06-17T04:30:00",  # Wed, but before hours
-            "timezone": booking_payload["timezone"],
+            "start": "2099-06-17T03:00:00-04:00", "end": "2099-06-17T04:30:00-04:00",  # Wed, but before hours
         })
     assert response.status_code == 400
 
@@ -2340,7 +2321,7 @@ def test_create_booking_rejects_a_tutor_who_does_not_host_the_link(client):
     tutor, booking_link = _narrow_schedule_link(client)
     other = client.post("/tutors/", json={**tutor_payload, "first_name": "Other"}).json()
     payload = {**booking_payload, "tutor_id": other["id"], "booking_link_id": booking_link["id"],
-               "start": "2099-06-10T14:00:00", "end": "2099-06-10T15:30:00"}
+               "start": "2099-06-10T14:00:00-04:00", "end": "2099-06-10T15:30:00-04:00"}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         response = client.post("/bookings/", json=payload)
     assert response.status_code == 400
@@ -2377,7 +2358,7 @@ def test_editing_a_links_policy_leaves_existing_bookings_alone(client):
 
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         later = client.post("/bookings/", json={
-            **payload, "start": "2099-06-17T16:00:00", "end": "2099-06-17T17:30:00",
+            **payload, "start": "2099-06-17T16:00:00-04:00", "end": "2099-06-17T17:30:00-04:00",
         }).json()
     assert later["cancel_action"] == "blocked", "a new booking picks up the edited policy"
 
@@ -2431,9 +2412,7 @@ def test_reschedule_carries_the_bookings_own_policy_forward(client):
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         moved = client.post(f"/bookings/{created['id']}/reschedule", json={
             "tutor_id": tutor["id"],
-            "start": "2099-06-17T16:00:00", "end": "2099-06-17T17:30:00",
-            "timezone": booking_payload["timezone"],
-        }).json()
+            "start": "2099-06-17T16:00:00-04:00", "end": "2099-06-17T17:30:00-04:00",        }).json()
     assert moved["cancel_action"] == "auto", "the moved booking keeps its original terms"
 
 
@@ -2475,7 +2454,7 @@ def test_unbilled_cursor_round_trips(client):
             ))
         db.commit()
 
-    time_min = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    time_min = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     base = f"/bookings/?time_min={time_min}&unbilled=true&payer_ids={payer_id}&page_size=1"
     page1 = client.get(base).json()
     assert len(page1["items"]) == 1

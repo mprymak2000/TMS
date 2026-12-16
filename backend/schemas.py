@@ -1,7 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, model_validator
-from datetime import date, time, datetime, timezone
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, computed_field, model_validator
+from datetime import UTC, date, time, datetime
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo
 
 from policy import get_cancel_action, get_reschedule_action, minutes_until
 from billing import line_charged_amount
@@ -78,9 +77,9 @@ class ContactCreate(_Input):
 class EnrollmentCreate(_Input):
     contact_id: int
     # Hourly / per session: required. Subscriptions: optional; left out means now.
-    started_at: datetime | None = None
+    started_at: AwareDatetime | None = None
     # Null means still enrolled. Can be in the future. Subscriptions: leave out; only cancel sets it.
-    ended_at: datetime | None = None
+    ended_at: AwareDatetime | None = None
     # The rate it starts on: one from the list, or a custom one for this client. Its unit can't
     # change later: monthly to hourly is a new enrollment.
     rate_id: int | None = None
@@ -101,9 +100,9 @@ class EnrollmentUpdate(_Input):
     No contact_id: an enrollment never moves to another person."""
     # Hourly / per session: required. Subscriptions: optional, and only until it begins; left out
     # means unchanged.
-    started_at: datetime | None = None
+    started_at: AwareDatetime | None = None
     # Null means still enrolled. Subscriptions: leave out; only cancel sets it.
-    ended_at: datetime | None = None
+    ended_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def validate_dates(self):
@@ -184,7 +183,7 @@ class EnrollmentRateCreate(_Input):
     enrollment_ids: list[int] = Field(min_length=1)
     rate_id: int | None = None
     custom_rate: CustomRateCreate | None = None
-    effective_at: datetime
+    effective_at: AwareDatetime
 
     @model_validator(mode="after")
     def validate_one_rate(self):
@@ -217,12 +216,11 @@ class EnrollmentResponse(BaseModel):
     @property
     def current_rate(self) -> RateResponse:
         """The rate today: the latest row that has started. Before the enrollment starts, the first."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         current = self.rates[0]
         # Walk oldest to newest, keeping the last row that has started
         for row in self.rates:
-            starts = row.effective_from if row.effective_from.tzinfo else row.effective_from.replace(tzinfo=timezone.utc)
-            if starts > now:
+            if row.effective_from > now:
                 break  # this row and every later one are still ahead
             current = row
         return current.rate
@@ -666,9 +664,8 @@ class BookingRequestCreate(_Input):
     # exactly one of these must be provided — mirrors the DB constraint
     booking_id: int | None = None
     booking_series_id: int | None = None
-    requested_start: datetime | None = None
-    requested_end: datetime | None = None
-    requested_timezone: str | None = None  # booker's timezone at time of request; stored as local time, UTC conversion deferred to approve
+    requested_start: AwareDatetime | None = None
+    requested_end: AwareDatetime | None = None
     requested_tutor_id: int | None = None
     reason: str | None = None
 
@@ -689,11 +686,10 @@ class BookingRequestCreate(_Input):
             raise ValueError("booking_id requires type 'cancel_occurrence' or 'reschedule_occurrence'")
 
         if self.type in _RESCHEDULE_TYPES:
-            if not self.requested_start or not self.requested_end or not self.requested_tutor_id or not self.requested_timezone:
-                raise ValueError("requested_start, requested_end, requested_tutor_id, and requested_timezone are required for reschedule requests")
+            if not self.requested_start or not self.requested_end or not self.requested_tutor_id:
+                raise ValueError("requested_start, requested_end and requested_tutor_id are required for reschedule requests")
             if self.requested_end <= self.requested_start:
                 raise ValueError("requested_end must be after requested_start")
-            # note: requested_start is in booker's local time — no UTC conversion here
         return self
 
 
@@ -707,7 +703,6 @@ class BookingRequestResponse(BaseModel):
     status: str
     requested_start: datetime | None = None
     requested_end: datetime | None = None
-    requested_timezone: str | None = None
     requested_tutor_id: int | None = None
     reason: str | None = None
     created_at: datetime
@@ -732,7 +727,6 @@ class BookingResponse(BaseModel):
     guest_reminder_phone: str | None = None
     start: datetime
     end: datetime
-    timezone: str
     status: str
     is_no_show: bool
     charge: float | None = None
@@ -803,18 +797,12 @@ class BookingSeriesResponse(BaseModel):
     request: BookingRequestResponse | None = None
 
 
-def _convert_to_utc(dt: datetime, tz_str: str) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=ZoneInfo(tz_str)).astimezone(timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 class BookingCreate(_Input):
     tutor_id: int
     booking_link_id: int
-    start: datetime
-    end: datetime
-    timezone: str
+    # Exact instants with a zone (the slot's own start/end); stored as UTC
+    start: AwareDatetime
+    end: AwareDatetime
     recur_until: date | None = None  # only honoured when booking_link.booker_can_set_recur_until=True
     recur_count: int | None = Field(default=None, ge=2)  # only honoured when booking_link.booker_can_set_count=True
 
@@ -825,12 +813,11 @@ class BookingCreate(_Input):
     sms_opt_in: bool = False
 
     @model_validator(mode="after")
-    def validate_and_convert(self):
-        self.start = _convert_to_utc(self.start, self.timezone)
-        self.end = _convert_to_utc(self.end, self.timezone)
+    def validate_times(self):
+        self.start, self.end = self.start.astimezone(UTC), self.end.astimezone(UTC)
         if self.end <= self.start:
             raise ValueError("end must be after start")
-        if self.start < datetime.now(timezone.utc):
+        if self.start < datetime.now(UTC):
             raise ValueError("start must be in the future")
         if self.recur_until is not None and self.recur_until < self.start.date():
             raise ValueError("recur_until must be on or after the booking start date")
@@ -920,17 +907,16 @@ class BookingSeriesUpdate(_Input):
 
 class BookingReschedule(_Input):
     tutor_id: int
-    start: datetime
-    end: datetime
-    timezone: str
+    # Exact instants with a zone; stored as UTC
+    start: AwareDatetime
+    end: AwareDatetime
 
     @model_validator(mode="after")
-    def validate_and_convert(self):
-        self.start = _convert_to_utc(self.start, self.timezone)
-        self.end = _convert_to_utc(self.end, self.timezone)
+    def validate_times(self):
+        self.start, self.end = self.start.astimezone(UTC), self.end.astimezone(UTC)
         if self.end <= self.start:
             raise ValueError("end must be after start")
-        if self.start < datetime.now(timezone.utc):
+        if self.start < datetime.now(UTC):
             raise ValueError("start must be in the future")
         return self
 
@@ -998,7 +984,7 @@ class CalendarInvoicesCreate(_Input):
     """Draft the calendar invoices for one cycle (the 1st to the end of a month). Every payer with
     something to bill, unless payer_ids narrows it. Also works on a cycle whose invoice was voided."""
     # Any moment in the cycle; worked out in business time. Mid-month is safest.
-    cycle: datetime
+    cycle: AwareDatetime
     payer_ids: list[int] | None = None
 
 
@@ -1007,7 +993,7 @@ class SubscriptionInvoiceCreate(_Input):
     cycle whose invoice was voided."""
     enrollment_id: int
     # Any moment in the cycle; the cycle is worked out from the enrollment's start.
-    cycle: datetime
+    cycle: AwareDatetime
 
 
 class AdHocInvoiceCreate(_Input):
@@ -1063,6 +1049,32 @@ class InvoiceLineResponse(BaseModel):
         return self.booking_row.public_id if self.booking_row else None
 
 
+class DiffLine(BaseModel):
+    """One side of a diff entry. line_id is null for a line that doesn't exist yet (new)."""
+    line_id: int | None = None
+    description: str
+    amount: float
+    booking_start: datetime | None = None
+    booking_end: datetime | None = None
+
+
+class DiffChange(BaseModel):
+    line_id: int
+    was: DiffLine
+    now: DiffLine
+    # Refresh re-snapshots the line, so a correction on it is dropped
+    drops_adjustment: bool
+
+
+class InvoiceDiffResponse(BaseModel):
+    """How a draft differs from drafting it fresh now. Refresh applies all of it; finalize needs it
+    empty."""
+    changed: list[DiffChange] = []
+    gone: list[DiffLine] = []
+    new: list[DiffLine] = []
+    is_clean: bool
+
+
 class InvoiceResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -1084,6 +1096,14 @@ class InvoiceResponse(BaseModel):
     paid_at: datetime | None = None
     created: datetime
     lines: list[InvoiceLineResponse] = []
+    # Drafts only, and only on GET /invoices/{id} (too costly for the list)
+    diff: InvoiceDiffResponse | None = None
+
+
+class InvoiceRefreshResponse(BaseModel):
+    invoice: InvoiceResponse
+    # What Refresh changed, described against the old lines
+    applied: InvoiceDiffResponse
 
 
 class InvoicePagedResponse(BaseModel):
@@ -1137,7 +1157,7 @@ class InvoiceItemInput(_Input):
     # Negative for a credit, so no ge=0 here.
     amount: float
     # Its date, UTC. Omit for now. Picks the period that bills it.
-    issued_at: datetime | None = None
+    issued_at: AwareDatetime | None = None
 
 
 class InvoiceItemResponse(BaseModel):

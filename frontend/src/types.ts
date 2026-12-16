@@ -164,7 +164,6 @@ export interface Booking {
   guest_reminder_phone: string | null   // frozen for guests; null once the contact is claimed
   start: string
   end: string
-  timezone: string
   status: string
   is_no_show: boolean
   rescheduled_to: string | null
@@ -273,7 +272,6 @@ export interface BookingRequest {
   status: string // 'pending' | 'approved' | 'denied'
   requested_start: string | null
   requested_end: string | null
-  requested_timezone: string | null
   requested_tutor_id: number | null
   reason: string | null
   created_at: string

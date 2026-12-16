@@ -4,16 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
 from billing import (
-    InvoiceExists, calendar_payers, draft_calendar_invoice, draft_subscription_invoice, money, retotal,
-    set_invoice_lines,
+    DraftDiff, InvoiceExists, apply_diff, calendar_payers, draft_calendar_invoice, draft_diff,
+    draft_subscription_invoice, money, retotal, set_invoice_lines,
 )
 from booking_utils import resolve_ref
 from database import get_db, get_settings
-from models import Enrollment, Invoice, InvoiceLine
+from models import Booking, Enrollment, Invoice, InvoiceItem, InvoiceLine
 from schemas import (
-    AdHocInvoiceCreate, CalendarInvoicesCreate, InvoiceLineAdjustmentInput, InvoicePagedResponse,
-    InvoicePaymentUpdate, InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate,
-    SubscriptionInvoiceCreate,
+    AdHocInvoiceCreate, CalendarInvoicesCreate, DiffChange, DiffLine, InvoiceDiffResponse,
+    InvoiceLineAdjustmentInput, InvoicePagedResponse, InvoicePaymentUpdate, InvoiceRefreshResponse,
+    InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate, SubscriptionInvoiceCreate,
 )
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -28,10 +28,14 @@ _NEXT_STATUS = {
 }
 
 
-def _editable_invoice(public_id: str, db: Session) -> Invoice:
+def _editable_invoice(public_id: str, db: Session, lock: bool = False) -> Invoice:
     """Drafts only. Once finalised, the lines are what the client was told they owe, so a mistake is
-    voided and drafted again rather than edited underneath them."""
-    invoice = db.query(Invoice).filter(Invoice.public_id == public_id).first()
+    voided and drafted again rather than edited underneath them.
+    `lock`: hold the row until commit, so two refreshes or a refresh and a finalize can't interleave."""
+    query = db.query(Invoice).filter(Invoice.public_id == public_id)
+    if lock:
+        query = query.with_for_update()
+    invoice = query.first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if invoice.status != "draft":
@@ -93,12 +97,39 @@ def get_invoices(
     return InvoicePagedResponse(items=invoices, total=total)
 
 
+def _diff_line(line: InvoiceLine) -> DiffLine:
+    return DiffLine(
+        line_id=line.id, description=line.description, amount=line.amount,
+        booking_start=line.booking_start, booking_end=line.booking_end,
+    )
+
+
+def _diff_response(diff: DraftDiff) -> InvoiceDiffResponse:
+    changed = [
+        DiffChange(
+            line_id=line.id, was=_diff_line(line), now=_diff_line(now),
+            drops_adjustment=line.adjustment_amount is not None or line.adjustment_percent is not None,
+        )
+        for line, now in diff.changed
+    ]
+    return InvoiceDiffResponse(
+        changed=changed,
+        gone=[_diff_line(line) for line in diff.gone],
+        new=[_diff_line(line) for line in diff.new],
+        is_clean=diff.is_clean,
+    )
+
+
 @router.get("/{public_id}", response_model=InvoiceResponse)
-def get_invoice(public_id: str, db: Session = Depends(get_db)):
+def get_invoice(public_id: str, db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """A draft comes with its diff: what Refresh would change."""
     invoice = db.query(Invoice).filter(Invoice.public_id == public_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    return invoice
+    response = InvoiceResponse.model_validate(invoice)
+    if invoice.status == "draft":
+        response.diff = _diff_response(draft_diff(db, invoice, settings))
+    return response
 
 
 @router.post("/calendar", response_model=list[InvoiceResponse], status_code=201)
@@ -170,11 +201,30 @@ def create_ad_hoc(
     return invoice
 
 
+@router.post("/{public_id}/refresh", response_model=InvoiceRefreshResponse)
+def refresh(public_id: str, db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """Make a draft match its sources (the whole diff, nothing picked). Returns the invoice and what
+    was applied, including which lines lost an adjustment."""
+    invoice = _editable_invoice(public_id, db, lock=True)
+    diff = draft_diff(db, invoice, settings)
+    applied = _diff_response(diff)  # read before applying: it describes the old lines
+    apply_diff(db, invoice, diff)
+    db.commit()
+    db.refresh(invoice)
+    return InvoiceRefreshResponse(invoice=InvoiceResponse.model_validate(invoice), applied=applied)
+
+
 @router.put("/{public_id}/status", response_model=InvoiceResponse)
-def update_status(public_id: str, body: InvoiceStatusUpdate, db: Session = Depends(get_db)):
+def update_status(
+    public_id: str, body: InvoiceStatusUpdate, db: Session = Depends(get_db), settings=Depends(get_settings),
+):
     """A verb subroute because it isn't a field write: only some transitions are legal, and
-    finalizing stamps `sent_at`. Payment is a separate axis — see update_payment."""
-    invoice = db.query(Invoice).filter(Invoice.public_id == public_id).first()
+    finalizing stamps `sent_at`. Payment is a separate axis — see update_payment.
+
+    Finalize locks the invoice and its sessions, then refuses unless the draft matches its sources,
+    so nothing stale goes out even if it changed after it was loaded."""
+    # Locked until commit: a refresh or a second finalize waits
+    invoice = db.query(Invoice).filter(Invoice.public_id == public_id).with_for_update().first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if body.status not in _NEXT_STATUS[invoice.status]:
@@ -182,6 +232,16 @@ def update_status(public_id: str, body: InvoiceStatusUpdate, db: Session = Depen
             status_code=409,
             detail=f"Cannot move an invoice from {invoice.status} to {body.status}",
         )
+
+    if body.status == "finalized":
+        # Lock its sessions and invoice items, so none changes between the check and the commit.
+        # Their write paths lock the same rows before checking, so they wait for this.
+        booking_ids = [line.booking_id for line in invoice.lines if line.booking_id is not None]
+        item_ids = [line.invoice_item_id for line in invoice.lines if line.invoice_item_id is not None]
+        db.query(Booking).filter(Booking.id.in_(booking_ids)).with_for_update().populate_existing().all()
+        db.query(InvoiceItem).filter(InvoiceItem.id.in_(item_ids)).with_for_update().populate_existing().all()
+        if not draft_diff(db, invoice, settings).is_clean:
+            raise HTTPException(status_code=409, detail="This draft is out of date with its sessions. Refresh it first")
 
     invoice.status = body.status
     if body.status == "finalized":

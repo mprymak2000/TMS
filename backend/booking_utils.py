@@ -4,6 +4,7 @@ import hashlib
 import json
 from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from models import Booking, BookingSeries, BookingLink, BookingLinkAvailability, BookingType, Contact, ContactManager, Tutor, FREQ_DAYS
 from schemas import AttendeeFacetOption, BookingFacets, BookingResponse, BookingLinkFacetOption, BookingTypeFacetOption, TutorFacetOption
@@ -18,9 +19,8 @@ def _occurrence_end(series: BookingSeries, start_local_date: date, tz: ZoneInfo)
 
 
 def _to_local_date(dt: datetime, tz: ZoneInfo) -> date:
-    """Normalize a possibly-naive UTC datetime to tz-aware, return its local date. Helpful for SQLite, which doesn't support tz-aware datetimes in queries."""
-    dt_utc = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-    return dt_utc.astimezone(tz).date()
+    """The local date of a UTC datetime."""
+    return dt.astimezone(tz).date()
 
 
 ## -------------- Recurrence rule (freq/interval/until/count) -------------- ##
@@ -96,27 +96,36 @@ def series_policy(source) -> dict:
 # them exactly like any other, which is what keeps the client list complete and makes registering
 # later a single write instead of a string-matched backfill.
 #
-# TODO: races. Every lookup here is find-then-insert, so two simultaneous bookings can duplicate an
-# emailless attendee, and on the payer the unique index turns the race into an IntegrityError 500
-# rather than a clean reuse. Fix is ON CONFLICT upserts on both, plus SELECT FOR UPDATE on the payer
-# row to cover the name-match path, always the payer and always first so nothing deadlocks.
-# Deferred: neither mechanism works on SQLite, so the tests wouldn't cover it.
+# Simultaneous bookings: emails are inserted with ON CONFLICT, and the payer's row is locked first.
+
 
 def normalize_email(email: str) -> str:
     """Lowercase and strip. Plus-addressing is left alone, jane+x@ is a real, different address."""
     return email.strip().lower()
 
 
+def _insert_or_get(db: Session, *, email: str, first: str, last: str, phone: str | None) -> tuple[Contact, bool]:
+    """The contact with this (normalized) email, created if missing, locked until commit.
+    Returns (contact, created). A booking racing for the same new address waits here and gets the row."""
+    inserted = db.execute(
+        pg_insert(Contact)
+        .values(email=email, first_name=first, last_name=last, phone=phone)
+        .on_conflict_do_nothing(index_elements=["email"])
+        .returning(Contact.id)
+    ).scalar()
+    contact = (
+        db.query(Contact).filter(Contact.email == email)
+        .with_for_update().populate_existing().one()
+    )
+    return contact, inserted is not None
+
+
 def _upsert_contact(db: Session, *, email: str, first: str, last: str, phone: str | None = None) -> Contact:
     """Find or create a contact by email, refreshing the profile only if nobody has claimed it."""
-    normalized = normalize_email(email)
-    contact = db.query(Contact).filter(Contact.email == normalized).first()
+    contact, created = _insert_or_get(db, email=normalize_email(email), first=first, last=last, phone=phone)
 
     # New address, so a new person.
-    if contact is None:
-        contact = Contact(email=normalized, first_name=first, last_name=last, phone=phone)
-        db.add(contact)
-        db.flush()
+    if created:
         return contact
 
     # Known address that nobody has proven they own. The newest booking is the better guess at whose
@@ -233,14 +242,13 @@ def resolve_attendee(db: Session, *, payer: Contact, first: str, last: str, emai
             #        per-payer, so nothing links the two rows.
             #      - DUPE: a dependent who once booked as their own payer already has an email on
             #        file, which the case above declines to touch.
-            attendee = Contact(
-                first_name=first,
-                last_name=last,
-                phone=phone,
-                email=normalize_email(email) if email else None,
-            )
-            db.add(attendee)
-            db.flush()
+            if email:
+                # Insert-or-get: another payer booking the same new address at the same moment gets this row
+                attendee, _ = _insert_or_get(db, email=normalize_email(email), first=first, last=last, phone=phone)
+            else:
+                attendee = Contact(first_name=first, last_name=last, phone=phone)
+                db.add(attendee)
+                db.flush()
 
     # 6. Grant the payer standing to book for them.
     _ensure_manager_link(db, payer, attendee)
@@ -275,10 +283,8 @@ def _ensure_occurrence(series: BookingSeries, start_utc: datetime, db: Session, 
             or start_local.time().replace(microsecond=0) != series.dtstart.time().replace(microsecond=0):
         raise ValueError("Datetime does not match series schedule")
     earliest = db.query(func.min(Booking.start)).filter(Booking.series_id == series.id).scalar()
-    if earliest is not None:
-        earliest_tz = earliest if earliest.tzinfo else earliest.replace(tzinfo=UTC)
-        if start_utc < earliest_tz:
-            raise ValueError("Datetime is before this series' earliest occurrence")
+    if earliest is not None and start_utc < earliest:
+        raise ValueError("Datetime is before this series' earliest occurrence")
     end_utc = _occurrence_end(series, start_local.date(), tz)
     new_booking = Booking(
         public_id=f"{series.public_id}:{int(start_utc.timestamp())}",
@@ -296,7 +302,6 @@ def _ensure_occurrence(series: BookingSeries, start_utc: datetime, db: Session, 
         start=start_utc,
         end=end_utc,
         status="confirmed",
-        timezone=series.bookings[0].timezone if series.bookings else settings.business_timezone,
     )
     db.add(new_booking)
     db.flush()
@@ -502,7 +507,7 @@ def _virtual_occurrences(
         raise ValueError("_virtual_occurrences: unbounded walk - neither count nor time_max is set")
 
     tz = ZoneInfo(settings.business_timezone)
-    existing_starts = {b.start if b.start.tzinfo else b.start.replace(tzinfo=UTC) for b in series.bookings} # existing materialized occurrences part of series, to skip when generating virtual occurrences
+    existing_starts = {b.start for b in series.bookings} # existing materialized occurrences part of series, to skip when generating virtual occurrences
 
     # Need a FLOOR so no virtual occurrences are generated before the series actually started.
     floor_date = series.dtstart.date()
@@ -546,7 +551,6 @@ def _virtual_occurrences(
                     booking_type_id=series.booking_type_id,
                     start=start_utc,
                     end=end_utc,
-                    timezone=settings.business_timezone,
                     status="confirmed",
                     is_no_show=False,
                     google_event_id=series.google_event_id,
@@ -596,8 +600,7 @@ def merge_occurrences(
     fetched in the first place."""
     def _sort_key(b):
         # (start, id) - id breaks ties on identical start, matching the cursor's own seek comparison.
-        start = b.start if b.start.tzinfo else b.start.replace(tzinfo=UTC)
-        return (start, b.id)
+        return (b.start, b.id)
     return sorted([*materialized_bookings, *virtual_occurrences], key=_sort_key, reverse=(order == "desc"))
 
 
@@ -625,8 +628,7 @@ def apply_series_time_scope(query, time_min: datetime | None, time_max: datetime
     if time_max is not None:
         # Convert time_max once, in Python, to a naive local datetime - dtstart is already naive
         # local, so this keeps the comparison entirely in one frame (no per-row SQL conversion).
-        time_max_utc = time_max if time_max.tzinfo else time_max.replace(tzinfo=UTC)
-        time_max_local = time_max_utc.astimezone(tz).replace(tzinfo=None)
+        time_max_local = time_max.astimezone(tz).replace(tzinfo=None)
         query = query.filter(BookingSeries.dtstart <= time_max_local)
     if time_min is not None:
         time_min_local = _to_local_date(time_min, tz)
@@ -791,8 +793,8 @@ def _filters_fingerprint(
     Deliberately excludes page_size (a display choice, not a scope change) and order/direction (Next/Prev from the
     same resume point isn't a different query). series_id scopes a cursor to one series' own occurrences endpoint,
     None for the multi-series /bookings/ endpoint."""
-    time_min_utc = (time_min if time_min.tzinfo else time_min.replace(tzinfo=UTC)) if time_min else None
-    time_max_utc = (time_max if time_max.tzinfo else time_max.replace(tzinfo=UTC)) if time_max else None
+    time_min_utc = time_min.astimezone(UTC) if time_min else None
+    time_max_utc = time_max.astimezone(UTC) if time_max else None
     canonical = json.dumps({
         "tutor_ids": sorted(tutor_ids),
         "booking_link_ids": sorted(booking_link_ids),
@@ -838,8 +840,7 @@ def encode_cursor(
         payer_ids,
         unbilled,
     )
-    start_utc = start if start.tzinfo else start.replace(tzinfo=UTC)
-    payload = {"start": int(start_utc.timestamp()), "public_id": public_id, "fingerprint": fingerprint}
+    payload = {"start": int(start.timestamp()), "public_id": public_id, "fingerprint": fingerprint}
     raw = json.dumps(payload, separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 

@@ -144,6 +144,8 @@ CHECK-enforced on booking_links and booking_series and are what keep this correc
 """
 
 from datetime import UTC, date, datetime, time, timedelta
+
+from pydantic import AwareDatetime
 from zoneinfo import ZoneInfo
 import logging
 
@@ -625,9 +627,7 @@ def get_available_slots(
         row = db.query(Booking).filter(Booking.public_id == exclude_ref).first()
         if row is not None:
             exclude_booking_id = row.id
-            r_start = row.start if row.start.tzinfo else row.start.replace(tzinfo=UTC)
-            r_end = row.end if row.end.tzinfo else row.end.replace(tzinfo=UTC)
-            exclude_span = (r_start.astimezone(business_tz), r_end.astimezone(business_tz))
+            exclude_span = (row.start.astimezone(business_tz), row.end.astimezone(business_tz))
         series_pub, sep, ts = exclude_ref.rpartition(":")
         if sep and ts.isdigit():
             s = db.query(BookingSeries).filter(BookingSeries.public_id == series_pub).first()
@@ -708,10 +708,8 @@ def get_available_slots(
 
     busy_dict = {t.id: {} for t in db_tutors}
     for b in booking_q.all():
-        b_start_utc = b.start if b.start.tzinfo else b.start.replace(tzinfo=UTC)
-        b_end_utc = b.end if b.end.tzinfo else b.end.replace(tzinfo=UTC)
-        b_start_local = b_start_utc.astimezone(business_tz)
-        b_end_local = b_end_utc.astimezone(business_tz)
+        b_start_local = b.start.astimezone(business_tz)
+        b_end_local = b.end.astimezone(business_tz)
         busy_dict[b.tutor_id].setdefault(b_start_local.date(), []).append((b_start_local, b_end_local))
     # rows arrive sorted (ORDER BY start) so each date's bucket is already sorted
 
@@ -731,8 +729,7 @@ def get_available_slots(
         dev_starts = set()
         for booked in series.bookings:
             if booked.status in ("cancelled", "rescheduled"):
-                dev_start_utc = booked.start if booked.start.tzinfo else booked.start.replace(tzinfo=UTC)
-                dev_starts.add(dev_start_utc.astimezone(business_tz).date())
+                dev_starts.add(booked.start.astimezone(business_tz).date())
         if exclude_hole is not None and exclude_hole[0] == series.id:
             dev_starts.add(exclude_hole[1])
 
@@ -805,8 +802,8 @@ def get_available_slots(
 def available_slots_endpoint(
     tutor_ids: list[int] = Query(),
     booking_link_id: int = Query(),
-    time_min: datetime = Query(),
-    time_max: datetime = Query(),
+    time_min: AwareDatetime = Query(),
+    time_max: AwareDatetime = Query(),
     exclude_ref: str | None = Query(default=None),         # booking being rescheduled
     exclude_series_ref: str | None = Query(default=None),  # series being rescheduled
     db: Session = Depends(get_db),
@@ -822,10 +819,6 @@ def available_slots_endpoint(
         BookingLink.id == booking_link_id, BookingLink.status != "archived"
     ).first():
         raise HTTPException(status_code=404, detail="Booking link not found")
-    if time_min.tzinfo is None:
-        time_min = time_min.replace(tzinfo=UTC)
-    if time_max.tzinfo is None:
-        time_max = time_max.replace(tzinfo=UTC)
     try:
         calendar_service = get_calendar_service(SCOPES)
     except Exception:
