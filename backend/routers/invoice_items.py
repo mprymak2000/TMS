@@ -12,10 +12,9 @@ router = APIRouter(prefix="/invoice-items", tags=["invoice-items"])
 
 @router.post("/", response_model=InvoiceItemResponse, status_code=201)
 def create_item(body: InvoiceItemInput, db: Session = Depends(get_db)):
-    """A charge with nothing to hang off — materials, a goodwill credit. Billed by the draft for the
+    """An amount with nothing to hang off — materials, a goodwill credit. Billed by the draft for the
     period its `issued_at` falls in: the attendee's subscription cycle if they're on one then, else
-    the payer's calendar month. No attendee: whichever of the payer's period drafts covering that
-    date runs first."""
+    the payer's calendar month. No attendee: always the calendar month."""
     for contact_id in {body.payer_id, body.attendee_id} - {None}:
         if db.get(Contact, contact_id) is None:
             raise HTTPException(status_code=404, detail="Contact not found")

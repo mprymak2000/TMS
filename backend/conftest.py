@@ -13,7 +13,10 @@ from main import app
 from models import Settings
 
 # Tests run on Postgres, the same database as production, in their own database so they never touch
-# real data. Docker must be up; the database is created on first run.
+# real data. Docker must be up.
+# - Database: created if missing (new machine, CI, after `docker compose down -v`), otherwise reused
+# - Tables: dropped and recreated every pytest run, so model changes need no reset
+# - Rows: emptied after every test
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "postgresql+psycopg2://postgres:password@localhost:5432/tms_test")
 
 engine = create_engine(TEST_DATABASE_URL)

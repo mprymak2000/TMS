@@ -820,7 +820,7 @@ class InvoiceItem(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     payer_id = Column(Integer, ForeignKey("contacts.id"), nullable=False, index=True)
-    # Attendee answers Who it's about, not who pays. It allows fee to be pulled into relavent invoice (subscription vs calendar and under which section). Null means payer-level and will just end up on the next invoice.
+    # Who it's for, not who pays; picks the invoice (their subscription, else the calendar). Null: payer-level, calendar invoice.
     attendee_id = Column(Integer, ForeignKey("contacts.id"), nullable=True, index=True)
     description = Column(String, nullable=False)
     amount = Column(Numeric(10, 2), nullable=False)   # negative for a credit

@@ -68,9 +68,10 @@ def _booking(link, tutor, payer, start=LAST_MONTH):
         return {"id": booking.id, "public_id": booking.public_id}
 
 
-def _item(payer, issued_at, amount=25):
+def _item(payer, issued_at, amount=25, attendee=None):
     with TestingSessionLocal() as db:
-        item = InvoiceItem(payer_id=payer["id"], description="Book", amount=amount, issued_at=issued_at)
+        item = InvoiceItem(payer_id=payer["id"], attendee_id=attendee and attendee["id"], description="Book",
+                           amount=amount, issued_at=issued_at)
         db.add(item)
         db.commit()
         return item.id
@@ -683,9 +684,10 @@ def test_a_cycle_takes_items_issued_in_the_previous_cycle(client, payer):
         db.add(enrollment)
         db.commit()
         enrollment_id = enrollment.id
-    previous = _item(payer, LAST_MONTH)            # in the previous cycle: taken
-    _item(payer, started - timedelta(days=1))       # before it: left for its own period
-    _item(payer, NOW - timedelta(minutes=1))        # this cycle: waits for the next invoice
+    previous = _item(payer, LAST_MONTH, attendee=payer)            # in the previous cycle: taken
+    _item(payer, started - timedelta(days=1), attendee=payer)       # before it: left for its own period
+    _item(payer, NOW - timedelta(minutes=1), attendee=payer)        # this cycle: waits for the next invoice
+    _item(payer, LAST_MONTH)                                        # payer-level: calendar invoice
     invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()})
     assert invoice.status_code == 201, invoice.json()
     assert [line["invoice_item_id"] for line in invoice.json()["lines"] if line["invoice_item_id"]] == [previous]
@@ -699,3 +701,105 @@ def test_only_a_subscription_has_cycles_to_draft(client, payer):
     body = {"enrollment_id": enrollment["id"], "cycle": NOW.isoformat()}
     assert client.post("/invoices/subscription", json=body).status_code == 409
     assert client.post("/invoices/subscription", json={**body, "enrollment_id": 9999}).status_code == 404
+
+
+# --- missed ---
+
+def _missed(client):
+    response = client.get("/invoices/missed")
+    assert response.status_code == 200, response.json()
+    return response.json()
+
+
+def _last_month_subscription(client, payer):
+    """Built as rows: an enrollment that started last month."""
+    rate = client.post("/rates/", json={
+        "name": "Monthly", "amount": 400, "unit": "per_month", "included_minutes": 240, "overage_amount": 60,
+    }).json()
+    started = MONTH_START - relativedelta(months=1)
+    with TestingSessionLocal() as db:
+        enrollment = Enrollment(contact_id=payer["id"], started_at=started,
+                                rates=[EnrollmentRate(effective_from=started, rate_id=rate["id"])])
+        db.add(enrollment)
+        db.commit()
+        return enrollment.id
+
+
+def test_a_session_released_by_a_void_is_missed(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _set_status(client, _finalized(client), "void")
+    assert [s["id"] for s in _missed(client)["calendar_sessions"]] == [booking["public_id"]]
+
+
+def test_a_session_in_a_month_with_no_invoice_is_not_missed(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    assert _missed(client)["count"] == 0
+
+
+def test_an_item_issued_in_an_invoiced_month_is_missed(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    _finalized(client)
+    item_id = _item(payer, LAST_MONTH)  # added after the month was invoiced
+    assert [i["id"] for i in _missed(client)["calendar_items"]] == [item_id]
+
+
+def test_an_ad_hoc_invoice_does_not_make_a_month_invoiced(client, link, tutor, payer):
+    billed = _booking(link, tutor, payer)
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))
+    client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [billed["public_id"]]})
+    assert _missed(client)["count"] == 0
+
+
+def test_billing_a_missed_session_clears_it(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _set_status(client, _finalized(client), "void")
+    response = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]})
+    assert response.status_code == 201, response.json()
+    assert _missed(client)["count"] == 0
+
+
+def test_a_started_cycle_with_no_invoice_is_missed(client, payer):
+    enrollment = _subscription(client, payer)
+    cycles = _missed(client)["cycles"]
+    assert [c["enrollment_id"] for c in cycles] == [enrollment["id"]]
+
+
+def test_a_subscription_session_released_by_a_void_is_missed(client, link, tutor, payer):
+    enrollment_id = _last_month_subscription(client, payer)
+    booking = _booking(link, tutor, payer, LAST_MONTH)  # last cycle: billed on this cycle's invoice
+    invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    _set_status(client, invoice, "finalized")
+    _set_status(client, invoice, "void")
+    missed = _missed(client)
+    assert [s["id"] for s in missed["subscription_sessions"]] == [booking["public_id"]]
+    assert missed["calendar_sessions"] == []
+    # Plus last month's cycle, never invoiced
+    assert len(missed["cycles"]) == 1
+    assert missed["count"] == 2
+
+
+def test_a_payer_level_item_goes_on_the_calendar_invoice_not_the_subscription(client, payer):
+    enrollment_id = _last_month_subscription(client, payer)
+    item_id = _item(payer, LAST_MONTH)
+    subscription = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    assert [line["invoice_item_id"] for line in subscription["lines"]] == [None]  # the fee alone
+    calendar = _draft_month(client)
+    assert [line["invoice_item_id"] for line in calendar[0]["lines"]] == [item_id]
+
+
+def test_a_payer_level_item_released_by_a_void_is_missed(client, payer):
+    _last_month_subscription(client, payer)
+    item_id = _item(payer, LAST_MONTH)
+    _set_status(client, _finalized(client), "void")
+    missed = _missed(client)
+    assert [i["id"] for i in missed["calendar_items"]] == [item_id]
+    assert missed["subscription_items"] == []
+
+
+def test_a_subscription_item_released_by_a_void_is_missed(client, payer):
+    enrollment_id = _last_month_subscription(client, payer)
+    item_id = _item(payer, LAST_MONTH, attendee=payer)
+    invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    _set_status(client, invoice, "finalized")
+    _set_status(client, invoice, "void")
+    assert [i["id"] for i in _missed(client)["subscription_items"]] == [item_id]

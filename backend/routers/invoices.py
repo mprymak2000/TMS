@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from billing import (
     DraftDiff, InvoiceExists, apply_diff, calendar_payers, draft_calendar_invoice, draft_diff,
-    draft_subscription_invoice, money, retotal, set_invoice_lines,
+    draft_subscription_invoice, missed, money, retotal, set_invoice_lines,
 )
 from booking_utils import resolve_ref
 from database import get_db, get_settings
@@ -13,7 +13,8 @@ from models import Booking, Enrollment, Invoice, InvoiceItem, InvoiceLine
 from schemas import (
     AdHocInvoiceCreate, CalendarInvoicesCreate, DiffChange, DiffLine, InvoiceDiffResponse,
     InvoiceLineAdjustmentInput, InvoicePagedResponse, InvoicePaymentUpdate, InvoiceRefreshResponse,
-    InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate, SubscriptionInvoiceCreate,
+    InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate, MissedCycle, MissedResponse,
+    SubscriptionInvoiceCreate,
 )
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -117,6 +118,22 @@ def _diff_response(diff: DraftDiff) -> InvoiceDiffResponse:
         gone=[_diff_line(line) for line in diff.gone],
         new=[_diff_line(line) for line in diff.new],
         is_clean=diff.is_clean,
+    )
+
+
+# Before /{public_id}, or "missed" matches as an invoice id
+@router.get("/missed", response_model=MissedResponse)
+def get_missed(db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """Unbilled past sessions and invoice items whose period is already invoiced, plus started
+    cycles with no invoice."""
+    result = missed(db, settings)
+    return MissedResponse(
+        calendar_sessions=result.calendar_sessions,
+        calendar_items=result.calendar_items,
+        subscription_sessions=result.subscription_sessions,
+        subscription_items=result.subscription_items,
+        cycles=[MissedCycle(enrollment_id=e, cycle_start=c) for e, c in result.cycles],
+        count=result.count,
     )
 
 

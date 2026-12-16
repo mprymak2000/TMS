@@ -11,10 +11,10 @@ One question routes every past booking: was the attendee on a subscription when 
     no   -> the payer's calendar invoice for that month (all attendees), or ad hoc,
             priced charge ?? (covering enrollment ? its rate on that date : the booking's rate)
 
-Items route the same way, dated at `issued_at`, and only the draft for the period that date falls
-in takes them; payer-level items go on whichever of the payer's period drafts covering that date
-runs first. Billing is past-only. Periods are worked out in business time and
-stored as UTC.
+Items route the same way, by their attendee, dated at `issued_at`, and only the draft for the period
+that date falls in takes them. Payer-level items (no attendee) always go on the calendar invoice; to
+put one on a subscription invoice instead, attach it to the subscribed client. Billing is past-only.
+Periods are worked out in business time and stored as UTC.
 """
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -22,7 +22,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -349,7 +349,7 @@ def draft_subscription_invoice(db: Session, enrollment: Enrollment, at: datetime
     """The enrollment's invoice for the cycle around `at`. Fee ahead, usage behind:
     - this cycle's fee
     - the previous cycle's sessions, priced against its allowance
-    - invoice items issued in the previous cycle (this enrollment's, plus payer-level ones)
+    - invoice items for this client issued in the previous cycle (payer-level ones go on the calendar invoice)
 
     Usage is bounded by the previous cycle, so nothing older is swept in. The first cycle has no
     previous one, so it's the fee alone.
@@ -408,10 +408,7 @@ def _subscription_lines(db: Session, enrollment: Enrollment, start: datetime, en
             InvoiceItem.payer_id == payer_id,      # this payer's
             InvoiceItem.issued_at >= usage_start,  # inside the previous cycle
             InvoiceItem.issued_at < usage_end,
-            or_(
-                InvoiceItem.covering_enrollment.has(Enrollment.id == enrollment.id),  # issued during this enrollment
-                InvoiceItem.attendee_id.is_(None),                                    # or payer-level
-            ),
+            InvoiceItem.covering_enrollment.has(Enrollment.id == enrollment.id),  # for this client, issued during this enrollment
         ).order_by(InvoiceItem.issued_at)
         items = db.scalars(item_query).all()
 
@@ -595,3 +592,105 @@ def apply_diff(db: Session, invoice: Invoice, diff: DraftDiff) -> None:
     # Add what's new
     invoice.lines.extend(diff.new)
     retotal(db, invoice)
+
+
+# ── missed: unbilled things whose period is already invoiced ────────────────
+
+@dataclass
+class Missed:
+    """Past unbilled sessions and invoice items whose period already has an invoice (any status),
+    plus started cycles with no invoice. Everything a void released lands here."""
+    calendar_sessions: list[Booking]
+    calendar_items: list[InvoiceItem]
+    subscription_sessions: list[Booking]
+    subscription_items: list[InvoiceItem]
+    cycles: list[tuple[int, datetime]]
+
+    @property
+    def count(self) -> int:
+        return (len(self.calendar_sessions) + len(self.calendar_items) + len(self.subscription_sessions)
+                + len(self.subscription_items) + len(self.cycles))
+
+
+def _month_start(column, tz_name: str):
+    """SQL: the 1st of the business-time month a timestamp falls in, as UTC."""
+    local = func.timezone(tz_name, column)          # UTC -> business wall clock
+    first = func.date_trunc("month", local)         # back to the 1st, midnight
+    return func.timezone(tz_name, first)            # wall clock -> UTC
+
+
+def _calendar_invoiced(payer_id, period_start):
+    """SQL: the payer has a calendar invoice (any status) for the period starting here."""
+    return select(Invoice.id).where(
+        Invoice.payer_id == payer_id,                  # this payer's
+        Invoice.subscription_enrollment_id.is_(None),  # calendar, not subscription
+        Invoice.period_start == period_start,          # this month (ad hoc's is null, never matches)
+    ).exists()
+
+
+def missed(db: Session, settings) -> Missed:
+    """Everything that should have been billed and wasn't. Read-only."""
+    tz_name = settings.business_timezone
+    tz = ZoneInfo(tz_name)
+    now = datetime.now(UTC)
+
+    # Calendar sessions whose month is already invoiced
+    calendar_sessions = db.scalars(select(Booking).where(
+        billable(),                                    # unbilled, past, not subscription, billable status
+        _calendar_invoiced(                            # the payer's invoice for that month exists
+            Booking.payer_id,
+            _month_start(Booking.start, tz_name),
+        ),
+    ).order_by(Booking.start)).all()
+
+    # Calendar invoice items whose month is already invoiced
+    calendar_items = db.scalars(select(InvoiceItem).where(
+        billable_item(),                               # unbilled, not subscription
+        InvoiceItem.issued_at < now,                   # already issued
+        _calendar_invoiced(                            # the payer's invoice for that month exists
+            InvoiceItem.payer_id,
+            _month_start(InvoiceItem.issued_at, tz_name),
+        ),
+    ).order_by(InvoiceItem.issued_at)).all()
+
+    # Subscription sessions, filtered by cycle below
+    sessions = db.scalars(select(Booking).where(
+        ~Booking.invoice_line.has(),                         # unbilled
+        Booking.start < now,                                 # already happened
+        Booking.covering_enrollment.has(is_subscription()),  # on a subscription at the time
+        Booking.status.in_(("confirmed", "cancelled")),      # not rescheduled away
+    ).order_by(Booking.start)).all()
+
+    # Subscription invoice items, filtered by cycle below
+    items = db.scalars(select(InvoiceItem).where(
+        ~InvoiceItem.invoice_line.has(),                         # unbilled
+        InvoiceItem.issued_at < now,                             # already issued
+        InvoiceItem.covering_enrollment.has(is_subscription()),  # on a subscription when issued
+    ).order_by(InvoiceItem.issued_at)).all()
+
+    # Every subscription cycle already invoiced, as (enrollment, cycle start)
+    invoiced = set(db.execute(select(Invoice.subscription_enrollment_id, Invoice.period_start).where(
+        Invoice.subscription_enrollment_id.isnot(None),  # subscription invoices (voided included)
+    )).tuples())
+
+    def usage_invoiced(enrollment: Enrollment, at: datetime) -> bool:
+        # A cycle's usage is billed on the next cycle's invoice
+        _, next_cycle_start = _cycle_bounds(enrollment, at, tz)
+        return (enrollment.id, next_cycle_start) in invoiced
+
+# Keep the subscription sessions whose billing cycle was already invoiced (means it was missed)
+    subscription_sessions = [s for s in sessions if usage_invoiced(s.covering_enrollment, s.start)]
+
+    # Same for invoice items, by issued_at
+    subscription_items = [i for i in items if usage_invoiced(i.covering_enrollment, i.issued_at)]
+
+    # Started cycles with no invoice at all
+    cycles = due_subscription_cycles(db, settings)
+
+    return Missed(
+        calendar_sessions=list(calendar_sessions),
+        calendar_items=list(calendar_items),
+        subscription_sessions=subscription_sessions,
+        subscription_items=subscription_items,
+        cycles=cycles,
+    )

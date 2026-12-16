@@ -1170,3 +1170,19 @@ class InvoiceItemResponse(BaseModel):
     amount: float
     issued_at: datetime
     created: datetime
+
+
+class MissedCycle(BaseModel):
+    """A subscription cycle that has started with no invoice."""
+    enrollment_id: int
+    cycle_start: datetime
+
+
+class MissedResponse(BaseModel):
+    """GET /invoices/missed. Two tabs: calendar and subscriptions; count is the badge."""
+    calendar_sessions: list[BookingResponse]
+    calendar_items: list[InvoiceItemResponse]
+    subscription_sessions: list[BookingResponse]
+    subscription_items: list[InvoiceItemResponse]
+    cycles: list[MissedCycle]
+    count: int

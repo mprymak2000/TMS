@@ -129,7 +129,8 @@ backend/
     bookings.py               # Full booking CRUD + Google Calendar integration
     invoices.py               # Invoice list/detail; drafts: POST /calendar (a cycle, many payers),
                               # POST /subscription (one enrollment's cycle), POST / (ad hoc);
-                              # status (finalize, void), payment, line adjust/remove, PUT /lines
+                              # status (finalize, void), payment, line adjust/remove, PUT /lines;
+                              # POST /{id}/refresh (apply the diff), GET /missed
     invoice_items.py          # Invoice items: amounts with no booking behind them, optionally for
                               # one attendee, dated by issued_at
     settings.py                # Business-wide singleton settings (business_timezone,
@@ -670,9 +671,9 @@ The series pair carries **no notice window** on purpose. "24 hours' notice" is a
 
 **Booking contact rules**: at least one email (student or parent) AND at least one phone required. Enforced at both router and DB (`CheckConstraint`) level.
 
-**Billing and invoicing** (`billing.py`) — **being redesigned.** The plan (the invoice redesign,
-Phases 3, 4, 6 and 7) is still in progress: the draft diff, Refresh, the missed view and the frontend
-aren't built. What's below is the backend as built. Lines point at what they bill; bookings and items
+**Billing and invoicing** (`billing.py`) — **being redesigned.** The plan (the invoice redesign) is
+still in progress: the picker cleanup (Phase 4), the frontend (Phase 6) and the remaining tests
+(Phase 7) aren't done. What's below is the backend as built. Lines point at what they bill; bookings and items
 know nothing about invoicing. This is the fourth design: refresh plus an `InvoiceAdjustment` table,
 write guards on sources, and a claim (`invoice_id` on bookings/items) were each built and torn out.
 The claim is why the current shape exists: it gave a booking two paths to its invoice, so every
@@ -769,9 +770,12 @@ covering `start`; its unit decides.
 - **Invoice items** carry an optional `attendee_id` and an `issued_at` (default now, can be
   backdated; `created` stays as the audit stamp). They route like a booking dated at `issued_at`
   (`InvoiceItem.covering_enrollment`), and only the draft for the period that date falls in takes
-  them: a calendar draft takes that month's, a subscription draft the previous cycle's. Payer-level
-  items go on whichever period draft covering the date runs first. `billable_item()` is the
-  non-subscription filter.
+  them: a calendar draft takes that month's, a subscription draft the previous cycle's. **One home
+  per item, decided by data, never by which job runs first:** payer-level items (no attendee) always
+  go on the calendar invoice. A family on a subscription only gets a small calendar invoice for one;
+  to avoid it, attach the item to the subscribed client and it rides the subscription invoice.
+  (Consolidated billing, one invoice per payer per period, would remove the question.)
+  `billable_item()` is the non-subscription filter.
 - **Periods** are worked out in business time (`_month_bounds`, `_cycle_bounds`; months via
   `relativedelta`, so a 31st start falls on the last day of shorter months) and stored as UTC
   `DateTime(timezone=True)`. Display them in the business timezone, not the browser's.
@@ -803,12 +807,21 @@ via CHECK), so `amount` is always the "was" and the adjusted total the "is". Che
 and Xero (`DiscountAmount`/`DiscountRate`, mutually exclusive); only Lago has a separate table, because
 it re-derives drafts.
 
-**Planned, not built (Phase 3 of the invoice redesign): drift is detected, never silently fixed.** On
-load and at finalize, diff every draft line against its source — changed, gone (deleted, rescheduled
-away, cancelled with no charge, moved out of the period, now under a subscription), new (period invoices
-only). Refresh applies the whole diff; finalize is blocked until it's clean. A missed view lists
-unbilled past sessions and invoice items in already-invoiced periods (everything a void released lands
-there), with a count badge. Until then, a stale draft is fixed by deleting it and drafting again.
+**Drift is detected, never silently fixed.** `draft_diff` compares every draft line with what drafting
+it fresh would give now, built from the same line builders as the drafts (`_calendar_lines`,
+`_subscription_lines`), so the two can't disagree: changed, gone (deleted, rescheduled away, cancelled
+with no charge, moved out of the period, now under a subscription), new (period invoices only).
+`GET /invoices/{id}` returns it for drafts; `POST /invoices/{id}/refresh` applies the whole diff (a
+changed line loses its adjustment). Finalize locks the invoice, its bookings and items, re-runs the
+diff and 409s if it isn't clean.
+
+**The missed view** (`GET /invoices/missed`, `billing.missed()`): what should have been billed and
+wasn't. Past unbilled sessions and invoice items whose period already has an invoice (any status,
+so everything a void released lands here), plus started subscription cycles with no invoice. Two
+tabs' worth: calendar (the payer's month is invoiced) and subscriptions (the cycle that bills it is
+invoiced), and a `count` for the badge. An ad-hoc invoice has no period, so it never makes a month
+count as invoiced. Cleared by drafting the period by hand, adding to a draft, an ad-hoc invoice,
+comping, or deleting.
 
 **Cancelling never touches an invoice.** A cancelled booking bills only if it carries a `charge` (the
 late-cancel fee) on the calendar path; on a subscription it uses allowance. `is_no_show` is a record
