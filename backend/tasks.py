@@ -10,7 +10,7 @@ from billing import (
     InvoiceExists, calendar_payers, draft_calendar_invoice, draft_subscription_invoice,
     due_subscription_cycles, money,
 )
-from booking_utils import _ensure_occurrence, active_series_filter, indefinite_series_filter, is_series_active, series_step
+from booking_utils import _ensure_occurrence, active_series_filter, indefinite_series_filter, is_series_active, materialize_past, series_step
 
 # Strip SQLAlchemy dialect prefix (+psycopg2) — psycopg3 expects plain postgresql://
 _dsn = os.getenv("DATABASE_URL", "").replace("+psycopg2", "")
@@ -69,7 +69,7 @@ def extend_all_series(timestamp: int):
 # series_id: injected by Procrastinate from the job row kwargs.
 @app.task
 def extend_single_series(series_id: int):
-    """Ensure a single active indefinite series has exactly one upcoming confirmed occurrence."""
+    """Make every past occurrence of an active indefinite series a row, and keep one upcoming one."""
     db = SessionLocal()
     try:
         settings = db.query(Settings).filter(Settings.id == 1).first()
@@ -88,9 +88,16 @@ def extend_single_series(series_id: int):
         today = datetime.now(tz).date()
         if not is_series_active(series, db):
             return
+
+        # Catch up first: in the event past recurring sessions (series) were somehow not materialized,
+        # create them now. This is a no-op if all past occurrences already exist (idempotent)
+        materialize_past(db, settings, BookingSeries.id == series.id)
+
         # Same race as above, different cause: the series' tutor may have gone inactive since this
         # job was enqueued. Don't attach new future occurrences to a tutor no longer taking them.
+        # Past ones still happened, so the catch-up above runs regardless.
         if not series.tutor.is_active:
+            db.commit()
             return
 
         has_future = (
@@ -102,21 +109,17 @@ def extend_single_series(series_id: int):
             )
             .first()
         )
-        if has_future:
-            return
-
         latest = (
             db.query(Booking)
             .filter(Booking.series_id == series.id)
             .order_by(Booking.start.desc())
             .first()
         )
-        if latest is None:
-            return
-
-        next_date = latest.start.astimezone(tz).date() + series_step(series)
-        next_start_utc = datetime.combine(next_date, series.dtstart.time(), tzinfo=tz).astimezone(UTC)
-        _ensure_occurrence(series, next_start_utc, db, settings)
+        # Then the next upcoming one, unless one is already there
+        if not has_future and latest is not None:
+            next_date = latest.start.astimezone(tz).date() + series_step(series)
+            next_start_utc = datetime.combine(next_date, series.dtstart.time(), tzinfo=tz).astimezone(UTC)
+            _ensure_occurrence(series, next_start_utc, db, settings)
         db.commit()
     except Exception:
         logging.exception(f"extend_single_series: failed for series {series_id}")
@@ -205,6 +208,8 @@ def draft_all_calendar_invoices(timestamp: int):
         if settings is None:
             return
         last_month = datetime.now(UTC) - timedelta(days=1)
+        materialize_past(db, settings)  # rows first: calendar_payers reads rows only
+        db.commit()
         payer_ids = calendar_payers(db, last_month, settings, skip_invoiced=True)
         for payer_id in payer_ids:
             # ISO string: job kwargs have to be JSON.

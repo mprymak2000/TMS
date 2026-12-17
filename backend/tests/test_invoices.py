@@ -6,54 +6,22 @@ is past-only, so sessions sit in last month.
 The old design's tests (prices, /generate, stints) were removed; the plan's Phase 7 list has what to
 rewrite here (pricing, routing, adjustments, numbering, picker)."""
 import threading
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from dateutil.relativedelta import relativedelta
+from sqlalchemy.exc import IntegrityError
 
-from billing import calendar_payers, draft_diff, due_subscription_cycles
-from conftest import TestingSessionLocal
-from models import (
-    Booking, BookingLink, BookingLinkAvailability, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine,
-    Schedule, ScheduleDay, Settings,
-)
+from billing import _cycle_bounds, calendar_payers, draft_diff, due_subscription_cycles
+from conftest import TestingSessionLocal, series_rows
+from models import Booking, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine, Settings
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 MONTH_START = NOW.replace(day=1, hour=0, minute=0, second=0)
 LAST_MONTH = MONTH_START - relativedelta(months=1) + timedelta(days=14)  # mid last month
-
-
-@pytest.fixture
-def payer(client):
-    return client.post("/contacts/", json={
-        "first_name": "Pat", "last_name": "Payer", "email": "pat@example.com",
-    }).json()
-
-
-@pytest.fixture
-def tutor(client):
-    return client.post("/tutors/", json={
-        "first_name": "T", "last_name": "T", "pay_rate": 0, "calendar_id": "cal@example.com",
-    }).json()
-
-
-@pytest.fixture
-def link(client, tutor):
-    """A link at $80 a session, built as rows. The all-day schedule is only there so a reschedule
-    passes the slot check."""
-    rate = client.post("/rates/", json={"name": "Session", "amount": 80, "unit": "per_session"}).json()
-    with TestingSessionLocal() as db:
-        row = BookingLink(slug=f"s-{uuid4().hex[:8]}", duration_minutes=60, rate_id=rate["id"])
-        schedule = Schedule(tutor_id=tutor["id"], name="All day", is_default=True, timezone="UTC")
-        db.add_all([row, schedule])
-        db.flush()
-        for day in range(7):
-            db.add(ScheduleDay(schedule_id=schedule.id, day_of_week=day, start_time=time(0, 0), end_time=time(23, 59)))
-        db.add(BookingLinkAvailability(booking_link_id=row.id, tutor_id=tutor["id"], schedule_id=schedule.id))
-        db.commit()
-        return {"id": row.id, "rate_id": rate["id"]}
 
 
 def _booking(link, tutor, payer, start=LAST_MONTH):
@@ -80,6 +48,16 @@ def _item(payer, issued_at, amount=25, attendee=None):
 def _draft_month(client, cycle=LAST_MONTH):
     response = client.post("/invoices/calendar", json={"cycle": cycle.isoformat()})
     assert response.status_code == 201, response.json()
+    return response.json()
+
+
+def _ad_hoc(client, payer, booking_ids=(), item_ids=()):
+    """An empty ad-hoc draft, then the picks added to it."""
+    created = client.post("/invoices/", json={"payer_id": payer["id"]})
+    assert created.status_code == 201, created.json()
+    body = {"booking_ids": list(booking_ids), "item_ids": list(item_ids)}
+    response = client.put(f"/invoices/{created.json()['id']}/lines", json=body)
+    assert response.status_code == 200, response.json()
     return response.json()
 
 
@@ -158,8 +136,7 @@ def test_the_job_skips_a_month_with_any_invoice(client, link, tutor, payer, stat
 def test_an_ad_hoc_invoice_never_stops_the_job(client, link, tutor, payer):
     booking = _booking(link, tutor, payer)
     _item(payer, LAST_MONTH)
-    response = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]})
-    assert response.status_code == 201
+    _ad_hoc(client, payer, [booking["public_id"]])
     with TestingSessionLocal() as db:
         assert calendar_payers(db, LAST_MONTH, db.get(Settings, 1), skip_invoiced=True) == {payer["id"]}
 
@@ -465,7 +442,7 @@ def test_a_late_session_and_item_are_new(client, link, tutor, payer):
 
 def test_an_ad_hoc_invoice_has_nothing_new(client, link, tutor, payer):
     booking = _booking(link, tutor, payer)
-    invoice = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]}).json()
+    invoice = _ad_hoc(client, payer, [booking["public_id"]])
     _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))
     _move(booking, LAST_MONTH + timedelta(days=1))
     assert _diff(invoice) == (1, 0, 0)
@@ -572,7 +549,7 @@ def test_a_deleted_item_blocks_finalizing(client, payer):
 
 def test_a_stale_ad_hoc_invoice_cannot_be_finalized(client, link, tutor, payer):
     booking = _booking(link, tutor, payer)
-    invoice = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]}).json()
+    invoice = _ad_hoc(client, payer, [booking["public_id"]])
     _move(booking, LAST_MONTH + timedelta(days=1))
     assert _set_status(client, invoice, "finalized").status_code == 409
 
@@ -746,15 +723,14 @@ def test_an_item_issued_in_an_invoiced_month_is_missed(client, link, tutor, paye
 def test_an_ad_hoc_invoice_does_not_make_a_month_invoiced(client, link, tutor, payer):
     billed = _booking(link, tutor, payer)
     _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))
-    client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [billed["public_id"]]})
+    _ad_hoc(client, payer, [billed["public_id"]])
     assert _missed(client)["count"] == 0
 
 
 def test_billing_a_missed_session_clears_it(client, link, tutor, payer):
     booking = _booking(link, tutor, payer)
     _set_status(client, _finalized(client), "void")
-    response = client.post("/invoices/", json={"payer_id": payer["id"], "booking_ids": [booking["public_id"]]})
-    assert response.status_code == 201, response.json()
+    _ad_hoc(client, payer, [booking["public_id"]])
     assert _missed(client)["count"] == 0
 
 
@@ -803,3 +779,319 @@ def test_a_subscription_item_released_by_a_void_is_missed(client, payer):
     _set_status(client, invoice, "finalized")
     _set_status(client, invoice, "void")
     assert [i["id"] for i in _missed(client)["subscription_items"]] == [item_id]
+
+
+# --- past sessions still virtual (the extend job fell behind) ---
+
+LAST_MONTH_START = MONTH_START - relativedelta(months=1)
+
+
+def test_the_calendar_draft_bills_past_sessions_that_were_still_virtual(client, virtual_series):
+    invoice = _draft_month(client)[0]
+    last_month = series_rows(virtual_series["id"], LAST_MONTH_START, MONTH_START)
+    assert len(last_month) >= 4
+    assert {line["booking_id"] for line in invoice["lines"]} == {b.public_id for b in last_month}
+
+
+def test_the_subscription_draft_bills_past_sessions_that_were_still_virtual(client, payer, virtual_series):
+    enrollment_id = _last_month_subscription(client, payer)
+    invoice = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    last_month = series_rows(virtual_series["id"], LAST_MONTH_START, MONTH_START)
+    assert len(last_month) >= 4
+    assert {line["booking_id"] for line in invoice["lines"] if line["booking_id"]} == {b.public_id for b in last_month}
+
+
+def test_an_ad_hoc_draft_makes_the_rows_the_picker_lists(client, payer, virtual_series):
+    _ad_hoc(client, payer)
+    assert len(series_rows(virtual_series["id"])) == virtual_series["past"]
+    picker = client.get(f"/bookings/?billable=true&payer_ids={payer['id']}&page_size=100").json()
+    assert len(picker["items"]) == virtual_series["past"]
+
+
+def test_the_missed_view_makes_no_rows(client, virtual_series):
+    client.get("/invoices/missed")
+    assert series_rows(virtual_series["id"]) == []
+
+
+def test_making_past_rows_twice_adds_nothing(client, payer, virtual_series):
+    _ad_hoc(client, payer)
+    _ad_hoc(client, payer)
+    assert len(series_rows(virtual_series["id"])) == virtual_series["past"]
+
+
+# --- unpriced sessions: shown and billable, only finalize waits for a price ---
+
+def _unprice(booking):
+    """No charge, no enrollment, no rate: nothing prices it."""
+    with TestingSessionLocal() as db:
+        db.get(Booking, booking["id"]).rate_id = None
+        db.commit()
+
+
+def _line(invoice):
+    return invoice["lines"][0]
+
+
+def _set_price(client, invoice, price):
+    return client.put(f"/invoices/{invoice['id']}/lines/{_line(invoice)['id']}/price", json={"price": price})
+
+
+def test_the_calendar_draft_takes_an_unpriced_session(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    _unprice(_booking(link, tutor, payer, LAST_MONTH + timedelta(days=1)))
+    invoice = _draft_month(client)[0]
+    assert sorted(line["amount"] is None for line in invoice["lines"]) == [False, True]
+    assert invoice["unpriced_count"] == 1
+    assert invoice["total"] == 80  # the unpriced line adds nothing yet
+
+
+def test_the_picker_adds_an_unpriced_session(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _unprice(booking)
+    invoice = _ad_hoc(client, payer, [booking["public_id"]])
+    assert _line(invoice)["amount"] is None
+
+
+def test_finalize_waits_for_every_price(client, link, tutor, payer):
+    _unprice(_booking(link, tutor, payer))
+    invoice = _draft_month(client)[0]
+    assert _set_status(client, invoice, "finalized").status_code == 409
+    assert _set_price(client, invoice, 60).status_code == 200
+    assert _set_status(client, invoice, "finalized").status_code == 200
+
+
+def test_setting_a_price_writes_the_session_charge(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _unprice(booking)
+    invoice = _set_price(client, _draft_month(client)[0], 60).json()
+    assert (_line(invoice)["amount"], invoice["total"], invoice["unpriced_count"]) == (60, 60, 0)
+    with TestingSessionLocal() as db:
+        assert db.get(Booking, booking["id"]).charge == 60
+    assert _diff(invoice) == (0, 0, 0)  # line and session agree
+
+
+def test_setting_a_price_on_a_priced_line_replaces_it_and_drops_the_adjustment(client, link, tutor, payer):
+    _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    client.put(f"/invoices/{invoice['id']}/lines/{_line(invoice)['id']}", json={"adjustment_amount": -10})
+    line = _line(_set_price(client, invoice, 50).json())
+    assert (line["amount"], line["adjustment_amount"], line["charged_amount"]) == (50, None, 50)
+
+
+def test_only_a_calendar_session_line_can_be_priced(client, link, tutor, payer):
+    _item(payer, LAST_MONTH)
+    item_invoice = _draft_month(client)[0]
+    assert _set_price(client, item_invoice, 10).status_code == 409  # an invoice item has its own amount
+
+    enrollment_id = _last_month_subscription(client, payer)
+    subscription = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()}).json()
+    fee_line = next(line for line in subscription["lines"] if line["enrollment_id"])
+    url = f"/invoices/{subscription['id']}/lines/{fee_line['id']}/price"
+    assert client.put(url, json={"price": 10}).status_code == 409
+
+
+def test_an_unpriced_line_cannot_be_adjusted(client, link, tutor, payer):
+    _unprice(_booking(link, tutor, payer))
+    invoice = _draft_month(client)[0]
+    url = f"/invoices/{invoice['id']}/lines/{_line(invoice)['id']}"
+    assert client.put(url, json={"adjustment_percent": 10}).status_code == 409
+
+
+def test_losing_a_price_is_a_change_not_gone(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _unprice(booking)
+    assert _diff(invoice) == (1, 0, 0)
+    refreshed = client.post(f"/invoices/{invoice['id']}/refresh").json()["invoice"]
+    assert (_line(refreshed)["amount"], refreshed["unpriced_count"]) == (None, 1)
+
+
+# --- lines point at what they bill ---
+
+def test_a_session_can_be_on_only_one_line(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    with TestingSessionLocal() as db:
+        first = Invoice(payer_id=payer["id"])
+        second = Invoice(payer_id=payer["id"])
+        first.lines.append(InvoiceLine(booking_id=booking["id"], description="a", amount=80))
+        second.lines.append(InvoiceLine(booking_id=booking["id"], description="b", amount=80))
+        db.add_all([first, second])
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+def test_removing_a_line_makes_its_session_billable_again(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _ad_hoc(client, payer, [booking["public_id"]])
+    client.delete(f"/invoices/{invoice['id']}/lines/{_line(invoice)['id']}")
+    picker = client.get(f"/bookings/?billable=true&payer_ids={payer['id']}").json()["items"]
+    assert [b["id"] for b in picker] == [booking["public_id"]]
+
+
+# --- subscription pricing ---
+
+def _subscription_rows(client, payer, started, ended=None, included=60):
+    """Built as rows, so it can start in a closed month. $400 a month, $60 an hour over."""
+    rate = client.post("/rates/", json={
+        "name": f"Monthly {included}", "amount": 400, "unit": "per_month",
+        "included_minutes": included, "overage_amount": 60,
+    }).json()
+    with TestingSessionLocal() as db:
+        enrollment = Enrollment(contact_id=payer["id"], started_at=started, ended_at=ended,
+                                rates=[EnrollmentRate(effective_from=started, rate_id=rate["id"])])
+        db.add(enrollment)
+        db.commit()
+        return enrollment.id
+
+
+def _set(booking, **fields):
+    with TestingSessionLocal() as db:
+        row = db.get(Booking, booking["id"])
+        for name, value in fields.items():
+            setattr(row, name, value)
+        db.commit()
+
+
+def _draft_cycle(client, enrollment_id):
+    response = client.post("/invoices/subscription", json={"enrollment_id": enrollment_id, "cycle": NOW.isoformat()})
+    assert response.status_code == 201, response.json()
+    return response.json()
+
+
+def _session_amounts(invoice):
+    """Session line amounts, in session order."""
+    sessions = sorted((line for line in invoice["lines"] if line["booking_id"]), key=lambda line: line["booking_start"])
+    return [line["amount"] for line in sessions]
+
+
+def test_sessions_use_the_allowance_then_go_to_overage(client, link, tutor, payer):
+    enrollment_id = _subscription_rows(client, payer, LAST_MONTH_START)
+    _set(_booking(link, tutor, payer, LAST_MONTH), charge=5)               # covered; charge ignored
+    _set(_booking(link, tutor, payer, LAST_MONTH + timedelta(days=1)), status="cancelled")  # uses allowance too
+    long = _booking(link, tutor, payer, LAST_MONTH + timedelta(days=2))
+    _set(long, end=LAST_MONTH + timedelta(days=2, hours=1, minutes=30))  # 90 minutes over
+    _set(_booking(link, tutor, payer, LAST_MONTH + timedelta(days=3)), status="rescheduled")  # moved away: not billed
+    invoice = _draft_cycle(client, enrollment_id)
+    assert _session_amounts(invoice) == [0, 60, 90]
+    assert [line["amount"] for line in invoice["lines"] if line["enrollment_id"]] == [400]
+
+
+def test_the_session_crossing_the_allowance_splits(client, link, tutor, payer):
+    enrollment_id = _subscription_rows(client, payer, LAST_MONTH_START, included=90)
+    _booking(link, tutor, payer, LAST_MONTH)
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))
+    assert _session_amounts(_draft_cycle(client, enrollment_id)) == [0, 30]  # 30 covered, 30 over
+
+
+def test_a_subscription_session_refuses_a_charge(client, link, tutor, payer):
+    _subscription_rows(client, payer, LAST_MONTH_START)
+    booking = _booking(link, tutor, payer)
+    response = client.put(f"/bookings/{booking['public_id']}", json={**_put_body(link), "charge": 5})
+    assert response.status_code == 409
+
+
+def test_a_cycle_anchored_on_the_31st_ends_on_the_last_day_of_shorter_months():
+    enrollment = Enrollment(started_at=datetime(2026, 1, 31, 12, tzinfo=UTC))
+    utc = ZoneInfo("UTC")
+    assert _cycle_bounds(enrollment, datetime(2026, 2, 15, tzinfo=UTC), utc) == (
+        datetime(2026, 1, 31, 12, tzinfo=UTC), datetime(2026, 2, 28, 12, tzinfo=UTC))
+    assert _cycle_bounds(enrollment, datetime(2026, 3, 30, tzinfo=UTC), utc) == (
+        datetime(2026, 2, 28, 12, tzinfo=UTC), datetime(2026, 3, 31, 12, tzinfo=UTC))
+
+
+def test_the_final_invoice_is_usage_only(client, link, tutor, payer):
+    enrollment_id = _subscription_rows(client, payer, LAST_MONTH_START - relativedelta(months=1), ended=MONTH_START)
+    _booking(link, tutor, payer)
+    invoice = _draft_cycle(client, enrollment_id)
+    assert [line["enrollment_id"] for line in invoice["lines"]] == [None]  # the session, no fee
+
+
+def test_a_session_before_the_subscription_goes_on_the_calendar_invoice(client, link, tutor, payer):
+    _subscription_rows(client, payer, LAST_MONTH)
+    before = _booking(link, tutor, payer, LAST_MONTH - timedelta(days=3))
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))  # under the subscription
+    lines = _draft_month(client)[0]["lines"]
+    assert [(line["booking_id"], line["amount"]) for line in lines] == [(before["public_id"], 80)]
+
+
+# --- what the picker lists ---
+
+def _picker_ids(client, payer):
+    items = client.get(f"/bookings/?billable=true&payer_ids={payer['id']}").json()["items"]
+    return {b["id"]: b["billable_amount"] for b in items}
+
+
+def test_the_picker_lists_a_free_session_and_skips_moved_and_subscription_ones(client, link, tutor, payer):
+    free = _booking(link, tutor, payer, LAST_MONTH - timedelta(days=3))
+    _set(free, charge=0)
+    _set(_booking(link, tutor, payer, LAST_MONTH - timedelta(days=2)), status="rescheduled")
+    _subscription_rows(client, payer, LAST_MONTH)
+    _set(_booking(link, tutor, payer, LAST_MONTH + timedelta(days=1)), charge=5)  # on a subscription: never here
+    assert _picker_ids(client, payer) == {free["public_id"]: 0}
+
+
+# --- the diff follows the session's payer and attendee ---
+
+def _contact(client, first):
+    return client.post("/contacts/", json={"first_name": first, "last_name": "X"}).json()
+
+
+def test_a_session_moved_to_another_payer_is_gone(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _set(booking, payer_id=_contact(client, "Other")["id"])
+    assert _diff(invoice) == (0, 1, 0)
+
+
+def test_a_session_moved_to_another_attendee_is_changed(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    invoice = _draft_month(client)[0]
+    _set(booking, attendee_id=_contact(client, "Sibling")["id"])
+    assert _diff(invoice) == (1, 0, 0)  # the description names the attendee
+
+
+# --- late subscription sessions: their cycle's invoice is already finalized ---
+
+TWO_MONTHS_AGO = LAST_MONTH_START - relativedelta(months=1)
+
+
+def _late_setup(client, link, tutor, payer, finalize=True):
+    """A subscription from two months ago whose last-month invoice (billing the first cycle) is out,
+    then a session in that first cycle recorded late."""
+    enrollment_id = _subscription_rows(client, payer, TWO_MONTHS_AGO)
+    body = {"enrollment_id": enrollment_id, "cycle": LAST_MONTH.isoformat()}
+    issued = client.post("/invoices/subscription", json=body).json()
+    if finalize:
+        _set_status(client, issued, "finalized")
+    late = _booking(link, tutor, payer, TWO_MONTHS_AGO + timedelta(days=10))
+    return enrollment_id, late
+
+
+def _late_lines(invoice):
+    return [line for line in invoice["lines"] if line["description"].endswith("(late)")]
+
+
+def test_a_late_session_goes_on_the_next_invoice_outside_the_allowance(client, link, tutor, payer):
+    enrollment_id, late = _late_setup(client, link, tutor, payer)
+    _booking(link, tutor, payer, LAST_MONTH)  # last cycle's session: still uses the allowance
+    invoice = _draft_cycle(client, enrollment_id)
+    assert [(line["booking_id"], line["amount"]) for line in _late_lines(invoice)] == [(late["public_id"], None)]
+    on_time = [line["amount"] for line in invoice["lines"] if line["booking_id"] and line not in _late_lines(invoice)]
+    assert on_time == [0]  # the late one didn't use up the allowance
+    assert _missed(client)["subscription_sessions"] == []
+
+
+def test_a_late_session_is_priced_by_hand(client, link, tutor, payer):
+    enrollment_id, _ = _late_setup(client, link, tutor, payer)
+    invoice = _draft_cycle(client, enrollment_id)
+    assert _set_status(client, invoice, "finalized").status_code == 409  # unpriced
+    url = f"/invoices/{invoice['id']}/lines/{_late_lines(invoice)[0]['id']}/price"
+    assert client.put(url, json={"price": 60}).status_code == 200
+    assert _diff(invoice) == (0, 0, 0)  # the price lives on the session, so a redraft agrees
+    assert _set_status(client, invoice, "finalized").status_code == 200
+
+
+def test_a_session_whose_invoice_is_still_a_draft_is_not_late(client, link, tutor, payer):
+    enrollment_id, _ = _late_setup(client, link, tutor, payer, finalize=False)
+    assert _late_lines(_draft_cycle(client, enrollment_id)) == []  # its own draft takes it
+

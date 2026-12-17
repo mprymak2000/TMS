@@ -178,8 +178,8 @@ export interface Booking {
   reschedule_action: 'auto' | 'request' | 'blocked'
   request: BookingRequest | null
   charge: number | null
-  // Only set by GET /bookings/?unbilled=true — what this session would bill if invoiced now.
-  would_bill: number | null
+  // Only set by GET /bookings/?billable=true: what it would bill now. Null there means unpriced.
+  billable_amount: number | null
 }
 
 export interface BookingSeries {
@@ -282,15 +282,16 @@ export interface BookingRequest {
 export interface InvoiceLine {
   id: number
   description: string
-  amount: number
+  amount: number | null           // null: unpriced
   adjustment_amount: number | null
   adjustment_percent: number | null
-  charged_amount: number
+  charged_amount: number | null   // null while unpriced
   enrollment_id: number | null
-  booking_id: number | null
+  // The session's public id. Null once the session is gone or the invoice was voided.
+  booking_id: string | null
+  booking_start: string | null
+  booking_end: string | null
   invoice_item_id: number | null
-  // The booking's ref, for sending this line back as still-selected. Null once the booking is gone.
-  booking_ref: string | null
 }
 
 export interface Invoice {
@@ -307,6 +308,7 @@ export interface Invoice {
   paid_at: string | null
   created: string
   lines: InvoiceLine[]
+  unpriced_count: number   // finalize refuses until 0
 }
 
 export interface InvoicePagedResponse {
@@ -314,13 +316,14 @@ export interface InvoicePagedResponse {
   total: number
 }
 
-// A charge with no booking behind it. invoice_id null means still pending.
+// An amount with no session behind it, billed by the period its issued_at falls in.
 export interface InvoiceItem {
   id: number
   payer_id: number
+  attendee_id: number | null   // null: payer-level, always the calendar invoice
   description: string
   amount: number
-  invoice_id: number | null
+  issued_at: string
   created: string
 }
 

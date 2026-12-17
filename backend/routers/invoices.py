@@ -5,14 +5,14 @@ from sqlalchemy.orm import Session, joinedload
 
 from billing import (
     DraftDiff, InvoiceExists, apply_diff, calendar_payers, draft_calendar_invoice, draft_diff,
-    draft_subscription_invoice, missed, money, retotal, set_invoice_lines,
+    draft_subscription_invoice, is_late_line, missed, money, retotal, set_invoice_lines,
 )
-from booking_utils import resolve_ref
+from booking_utils import materialize_past, resolve_ref
 from database import get_db, get_settings
-from models import Booking, Enrollment, Invoice, InvoiceItem, InvoiceLine
+from models import Booking, BookingSeries, Contact, Enrollment, Invoice, InvoiceItem, InvoiceLine
 from schemas import (
     AdHocInvoiceCreate, CalendarInvoicesCreate, DiffChange, DiffLine, InvoiceDiffResponse,
-    InvoiceLineAdjustmentInput, InvoicePagedResponse, InvoicePaymentUpdate, InvoiceRefreshResponse,
+    InvoiceLineAdjustmentInput, InvoiceLinePriceInput, InvoicePagedResponse, InvoicePaymentUpdate, InvoiceRefreshResponse,
     InvoiceResponse, InvoiceLinesUpdate, InvoiceStatusUpdate, MissedCycle, MissedResponse,
     SubscriptionInvoiceCreate,
 )
@@ -162,6 +162,8 @@ def draft_calendar_invoices(
     back the rest."""
     payer_ids = body.payer_ids
     if payer_ids is None:
+        materialize_past(db, settings)  # rows first: calendar_payers reads rows only
+        db.commit()
         payer_ids = calendar_payers(db, body.cycle, settings)
 
     invoices = []
@@ -202,17 +204,13 @@ def create_ad_hoc(
     db: Session = Depends(get_db),
     settings=Depends(get_settings),
 ):
-    """An ad-hoc invoice for one payer, holding the bookings and charges the admin picked. No
-    period."""
-    booking_ids = _resolve_booking_refs(body.booking_ids, db, settings)
+    """An ad-hoc draft for one payer, no period. Starts empty, this endpoint intializes; sessions and invoice items are added
+    after, with PUT /{id}/lines. Finalize refuses it while it's still empty."""
+    if db.get(Contact, body.payer_id) is None:
+        raise HTTPException(status_code=404, detail="Payer not found")
+    materialize_past(db, settings, BookingSeries.payer_id == body.payer_id)  # guards against past recurrent sessions that somehow weren't materialized as rows. should be a no-op if the daily scheduled job is runs as intended
     invoice = Invoice(payer_id=body.payer_id)
     db.add(invoice)
-    try:
-        set_invoice_lines(db, invoice, settings, booking_ids, body.item_ids)
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    if not invoice.lines:
-        raise HTTPException(status_code=422, detail="Pick at least one session or charge")
     db.commit()
     db.refresh(invoice)
     return invoice
@@ -257,6 +255,11 @@ def update_status(
         item_ids = [line.invoice_item_id for line in invoice.lines if line.invoice_item_id is not None]
         db.query(Booking).filter(Booking.id.in_(booking_ids)).with_for_update().populate_existing().all()
         db.query(InvoiceItem).filter(InvoiceItem.id.in_(item_ids)).with_for_update().populate_existing().all()
+        if invoice.period_start is None and not invoice.lines:  # ad hoc starts empty
+            raise HTTPException(status_code=409, detail="Add at least one session or invoice item first")
+        unpriced = sum(1 for line in invoice.lines if line.amount is None)
+        if unpriced:
+            raise HTTPException(status_code=409, detail=f"{unpriced} line(s) need a price first")
         if not draft_diff(db, invoice, settings).is_clean:
             raise HTTPException(status_code=409, detail="This draft is out of date with its sessions. Refresh it first")
 
@@ -323,10 +326,45 @@ def update_line(public_id: str, line_id: int, body: InvoiceLineAdjustmentInput, 
     line = next((l for l in invoice.lines if l.id == line_id), None)
     if line is None:
         raise HTTPException(status_code=404, detail="Line not found on this invoice")
+    setting_one = body.adjustment_amount is not None or body.adjustment_percent is not None
+    if line.amount is None and setting_one:
+        raise HTTPException(status_code=409, detail="This line has no price to adjust. Set its price first")
 
     # Decimal, not the float Pydantic parsed — the arithmetic below mixes it with amount.
     line.adjustment_amount = None if body.adjustment_amount is None else money(body.adjustment_amount)
     line.adjustment_percent = None if body.adjustment_percent is None else money(body.adjustment_percent)
+    retotal(db, invoice)
+    db.commit()
+    db.refresh(invoice)
+    return invoice
+
+
+@router.put("/{public_id}/lines/{line_id}/price", response_model=InvoiceResponse)
+def set_line_price(
+    public_id: str, line_id: int, body: InvoiceLinePriceInput, db: Session = Depends(get_db), settings=Depends(get_settings),
+):
+    """Set a session line's price, whether it had one or not. Writes the session's charge too, so the
+    line and its session agree and a redraft gives the same price. Drops the line's adjustment, which
+    was a correction to the old price. Calendar and ad hoc session lines, and late session lines on a
+    subscription invoice (outside the allowance, so they need their own price)."""
+    invoice = _editable_invoice(public_id, db)
+    line = next((l for l in invoice.lines if l.id == line_id), None)
+    if line is None:
+        raise HTTPException(status_code=404, detail="Line not found on this invoice")
+    if line.booking_id is None:
+        raise HTTPException(status_code=409, detail="Only a session line's price can be set")
+    if invoice.subscription_enrollment_id is not None and not is_late_line(db, invoice, line, settings):
+        raise HTTPException(
+            status_code=409,
+            detail="A subscription session is priced by the fee. Use an adjustment or an invoice item",
+        )
+
+    # Locked like every write to a billed session (see _require_not_finalized)
+    booking = db.query(Booking).filter(Booking.id == line.booking_id).with_for_update().one()
+    price = money(body.price)
+    booking.charge = price
+    line.amount = price
+    line.adjustment_amount = line.adjustment_percent = None
     retotal(db, invoice)
     db.commit()
     db.refresh(invoice)

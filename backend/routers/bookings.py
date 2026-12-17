@@ -15,8 +15,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select, tuple_
 
-from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
-from billing import billable, booking_amount, money
+from booking_utils import active_series_filter, apply_booking_time_scope, apply_scope_filters, apply_series_time_scope, build_rrule, compute_series_facets, compute_timeline_facets, decode_cursor, encode_cursor, indefinite_series_filter, is_indefinite, is_series_active, materialize_past, occurrence_policy, require_link_bookable, require_link_not_archived, require_slot_in_schedule, resolve_attendee, resolve_payer, resolve_ref, merge_occurrences, scoped_virtual_occurrences, series_inactive_reason, series_last_date, series_policy, series_step
+from billing import billable_filter, booking_amount, money
 from database import get_db, get_settings
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from gcal import SCOPES, get_calendar_service
@@ -146,7 +146,7 @@ def get_bookings(
     booking_type_ids: list[int] = Query(default=[]), # facet scope
     attendee_ids: list[int] = Query(default=[]), # facet scope
     payer_ids: list[int] = Query(default=[]), # no facet — the invoicing question, see apply_scope_filters
-    unbilled: bool = Query(default=False), # main scope - branch
+    billable: bool = Query(default=False), # main scope - branch
     time_min: AwareDatetime | None = Query(default=None), # main scope - time
     time_max: AwareDatetime | None = Query(default=None), # main scope - time
     include_cancelled: bool = Query(default=False), # facet scope
@@ -161,16 +161,19 @@ def get_bookings(
     filtered by tutor_ids/booking_link_ids/booking_type_ids/attendee_ids/payer_ids/pending_only,
     scoped by time_min/time_max. Facets returned alongside items.
 
-    unbilled=true narrows to what an invoice could still claim, virtual occurrences included — a
-    not-yet-materialized occurrence is unclaimed by construction, and putting one on an invoice is
-    what materializes it. Each row carries would_bill. See GET /bookings/pages for the total/page-based
-    equivalent, kept for API completeness only, not called by the frontend."""
+    billable=true: what an invoice can still take (`billable_filter()`), each with `billable_amount`
+    (null: unpriced). Past sessions only, and rows only: virtual occurrences are never listed. Meant
+    to be opened inside a draft, since creating a draft makes the payer's past sessions rows first;
+    called on its own, it can miss a past session that is still virtual.
+
+    See GET /bookings/pages for the total/page-based equivalent, kept for API completeness only, not
+    called by the frontend."""
     if order not in ("asc", "desc"):
         raise HTTPException(status_code=400, detail="order must be 'asc' or 'desc'")
 
     decoded_cursor = None
     if cursor is not None:
-        decoded_cursor = decode_cursor(cursor, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, time_min, time_max, pending_only, include_cancelled, payer_ids=payer_ids, unbilled=unbilled)
+        decoded_cursor = decode_cursor(cursor, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, time_min, time_max, pending_only, include_cancelled, payer_ids=payer_ids, billable=billable)
 
     today = datetime.now(ZoneInfo(settings.business_timezone)).date()
     materialized_query = db.query(Booking)
@@ -192,20 +195,21 @@ def get_bookings(
         booking_rows = scoped_query.order_by(*sort_cols).limit(page_size + 1).all()
         facets = compute_timeline_facets(base_query, None, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, None, None, settings, db) # no series scoping for pending-only request
         items = [BookingResponse.model_validate(booking) for booking in booking_rows[:page_size]]
-        next_cursor = encode_cursor(items[-1].start, items[-1].id, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, time_min, time_max, pending_only, include_cancelled, payer_ids=payer_ids, unbilled=unbilled) if len(booking_rows) > page_size else None
+        next_cursor = encode_cursor(items[-1].start, items[-1].id, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, time_min, time_max, pending_only, include_cancelled, payer_ids=payer_ids, billable=billable) if len(booking_rows) > page_size else None
         return BookingListResponse(items=items, next_cursor=next_cursor, facets=facets)
 
     ## main branch
     # scope materialized bookings by time, series by time overlap, then calculate facets
-    materialized_query = apply_booking_time_scope(materialized_query, time_min, time_max, include_cancelled)
+    # (billable: billable_filter() decides status instead, since a cancelled session with a charge bills)
+    materialized_query = apply_booking_time_scope(materialized_query, time_min, time_max, include_cancelled or billable)
     series_query = apply_series_time_scope(series_query, time_min, time_max, ZoneInfo(settings.business_timezone))
     facets = compute_timeline_facets(materialized_query, series_query, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, time_min, time_max, settings, db)
 
     # scope Bookings and BookingSeries by tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, using cursor as a start point
     scoped_materialized_query = apply_scope_filters(materialized_query, Booking, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, payer_ids=payer_ids)
     scoped_series_query = apply_scope_filters(series_query, BookingSeries, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids, payer_ids=payer_ids)
-    if unbilled:
-        scoped_materialized_query = scoped_materialized_query.filter(billable())
+    if billable:
+        scoped_materialized_query = scoped_materialized_query.filter(billable_filter())
     # seek direction must flip with `order` - "next page" means "after" ascending, "before" descending
     if decoded_cursor is not None:
         cursor_start, cursor_public_id = decoded_cursor
@@ -214,100 +218,36 @@ def get_bookings(
         past_cursor = booking_key < cursor_key if order == "desc" else booking_key > cursor_key
         scoped_materialized_query = scoped_materialized_query.filter(past_cursor)
 
-    # Sort and cap in SQL unconditionally — unbilled used to skip this because the Python filter
-    # below (covered-by-plan sessions) can shrink survivors under page_size even when the raw fetch
-    # was full, but that's now handled by tracking "did we hit the cap" separately from "how many
-    # survived", not by fetching everything. See the has_more logic below.
+    # Sort and cap in SQL: one more than a page, so the merge can tell whether there's more
     sort_cols = (Booking.start.desc(), Booking.public_id.desc()) if order == "desc" else (Booking.start.asc(), Booking.public_id.asc())
     scoped_materialized_query = scoped_materialized_query.order_by(*sort_cols).limit(page_size + 1)
 
-    # execute queries, generate virtual occurrences from series rules (indefinite only — a bounded
-    # series has every occurrence materialized, so it's already in scoped_materialized_bookings)
-    raw_materialized = scoped_materialized_query.all()
-    materialized_hit_limit = len(raw_materialized) > page_size
-    if unbilled:
-        # Priced and filtered rather than just fetched: a session covered by a monthly rate would
-        # claim with no line (set_invoice_sources silently no-ops it), so it doesn't belong in a
-        # list of things that are actually addable. would_bill is what the picker shows per row.
-        #
-        # This filter runs after the cap, so survivors can come up short of page_size even though
-        # materialized_hit_limit (captured above, before filtering) says there's more past the cap
-        # we never looked at — a payer whose only activity is one long-running fully-covered monthly
-        # series will filter an entire raw batch to nothing. has_more below is what carries that
-        # signal forward instead of the (now unreliable) survivor count.
-        scoped_materialized_bookings = []
-        for b in raw_materialized:
-            amount = booking_amount(b)
-            if amount is None:
-                continue
-            resp = BookingResponse.model_validate(b)
-            resp.would_bill = float(amount)
-            scoped_materialized_bookings.append(resp)
-    else:
-        scoped_materialized_bookings = [BookingResponse.model_validate(b) for b in raw_materialized]
+    # Run the row query
+    rows = scoped_materialized_query.all()
+    scoped_materialized_bookings = [BookingResponse.model_validate(b) for b in rows]
+    if billable:
+        # Price each row for the picker. Null: unpriced, still listed so it can be priced
+        for response, booking in zip(scoped_materialized_bookings, rows):
+            amount = booking_amount(booking)
+            response.billable_amount = None if amount is None else float(amount)
 
-    scoped_series = scoped_series_query.filter(indefinite_series_filter()).all()
-    raw_virtual_bookings = scoped_virtual_occurrences(scoped_series, time_min, time_max, page_size + 1, settings, decoded_cursor)
-    virtual_hit_limit = len(raw_virtual_bookings) > page_size
-    scoped_virtual_bookings = raw_virtual_bookings
-
-    if unbilled:
-        # Billing is past-only, and a virtual occurrence is always in the future.
+    # BUSINESS RULE: billing is past only. billable=true lists rows, never virtual occurrences, so a
+    # future session can never reach an invoice. Past ones that were still virtual are made rows by
+    # the draft the picker opens on (see "Virtual occurrences: limitations" in CLAUDE.md).
+    if billable:
         scoped_virtual_bookings = []
+    else:
+        # Virtual occurrences from series rules (indefinite only: a bounded series is all rows)
+        scoped_series = scoped_series_query.filter(indefinite_series_filter()).all()
+        scoped_virtual_bookings = scoped_virtual_occurrences(scoped_series, time_min, time_max, page_size + 1, settings, decoded_cursor)
 
-    # merge into a sorted list, take first page_size's worth, encode a cursor as a bookmark and discard the tail
-    # (the merge generates up to page_size's worth of materialized bookings and virtual occurrences generate up to 
-    # page_size's worth of virtual bookings. Generate each in parallel, merge and order, cut off the tail)
+    # Merge both sides in order, keep one page, and bookmark its last item if there's more
     merged = merge_occurrences(scoped_virtual_bookings, scoped_materialized_bookings, order)
     items = merged[:page_size]
-
-    # Two independent "more might exist" signals, OR'd together:
-    #   - len(merged) > page_size: we already fetched more than we're serving this page (true
-    #     whenever the raw fetch itself was bigger than page_size, filtering or not — the shape this
-    #     always worked on).
-    #   - materialized_hit_limit / virtual_hit_limit: the raw fetch hit its own cap, so there may be
-    #     unexamined rows past it, even though the post-filter survivor count alone doesn't show it.
-    # Both are needed: the first alone misses the all-filtered-out-batch case above; capping without
-    # the second would silently truncate pagination the moment a filtered batch came up short.
-    has_more = len(merged) > page_size or materialized_hit_limit or virtual_hit_limit
-
-    if not has_more:
-        cursor_start = cursor_id = None
-    elif items:
-        cursor_start, cursor_id = items[-1].start, items[-1].id
-    else:
-        # Degenerate case: every row/occurrence this page examined got filtered out, so there's
-        # nothing to serve, but more may exist past where we stopped looking (has_more is true).
-        # Resume from the EARLIER of the two raw batches' own last position, not from a served item
-        # (there isn't one) — safe because it's at or before both subsystems' actual stopping point,
-        # so neither can skip data; it may redundantly re-examine a little already-filtered ground on
-        # whichever side went further, which costs a bit, never correctness.
-        #
-        # This mirrors Google Calendar's own documented events.list contract for the identical
-        # reason (recurring-event expansion plus a post-expansion filter): "[a page] may include...
-        # none at all, even if there are more events matching the query," alongside a valid
-        # nextPageToken — an empty page with a cursor is a normal, expected shape here too.
-        raw_positions = []
-        if raw_materialized:
-            raw_positions.append((raw_materialized[-1].start, raw_materialized[-1].public_id))
-        if raw_virtual_bookings:
-            raw_positions.append((raw_virtual_bookings[-1].start, raw_virtual_bookings[-1].id))
-        cursor_start, cursor_id = min(raw_positions)
-
     next_cursor = encode_cursor(
-        cursor_start,
-        cursor_id,
-        tutor_ids,
-        booking_link_ids,
-        booking_type_ids,
-        attendee_ids,
-        time_min,
-        time_max,
-        pending_only,
-        include_cancelled,
-        payer_ids=payer_ids,
-        unbilled=unbilled,
-    ) if cursor_start is not None else None
+        items[-1].start, items[-1].id, tutor_ids, booking_link_ids, booking_type_ids, attendee_ids,
+        time_min, time_max, pending_only, include_cancelled, payer_ids=payer_ids, billable=billable,
+    ) if len(merged) > page_size else None
 
     return BookingListResponse(items=items, next_cursor=next_cursor, facets=facets)
 
@@ -984,7 +924,7 @@ def _batch_delete_instances(service, calendar_id: str, instance_ids: list[str], 
         batch.execute()
 
 
-def _cancel_series(db_series: BookingSeries, today: date, tz: ZoneInfo, db: Session, service) -> BookingSeries:
+def _cancel_series(db_series: BookingSeries, today: date, tz: ZoneInfo, db: Session, service, settings) -> BookingSeries:
     """Cancel series saga — truncates RRULE to today, deletes future occurrence rows, soft-deletes series.
     Caller is responsible for all policy checks (is_active, etc.) before calling this."""
     calendar_id = db_series.tutor.calendar_id
@@ -1011,6 +951,7 @@ def _cancel_series(db_series: BookingSeries, today: date, tz: ZoneInfo, db: Sess
         raise HTTPException(status_code=500, detail="Failed to cancel future instances of the series on calendar") from e
     # Draft lines stand, same as cancelling one occurrence. The admin removes them if they should.
     db.query(Booking).filter(Booking.series_id == db_series.id, Booking.start >= datetime.now(UTC)).delete(synchronize_session=False)
+    materialize_past(db, settings, BookingSeries.id == db_series.id)  # before truncating: after, it's no longer indefinite
     db_series.status = 'cancelled'
     # Truncating turns any rule into one that ends on a date — count and until can't coexist.
     db_series.until = today
@@ -1185,6 +1126,7 @@ def _reschedule_series(db_series: BookingSeries, booking_in:
     db.add(new_series)
     db.flush()
 
+    materialize_past(db, settings, BookingSeries.id == db_series.id)  # before truncating: after, it's no longer indefinite
     db_series.status = 'rescheduled'
     # Truncating ends the old rule on a date whatever it was before — count and until can't coexist.
     db_series.until = today
@@ -1257,7 +1199,7 @@ def delete_booking_series(id: str, db: Session = Depends(get_db), settings=Depen
     if db_series.status in ('cancelled', 'rescheduled'):
         raise HTTPException(status_code=400, detail=series_inactive_reason(db_series))
     service = get_calendar_service(SCOPES)
-    result = _cancel_series(db_series, today, business_tz, db, service)
+    result = _cancel_series(db_series, today, business_tz, db, service, settings)
     return _series_response(result, db)
 
 
@@ -1473,7 +1415,7 @@ def cancel_series_by_ref(ref: str, db: Session = Depends(get_db), settings=Depen
             raise HTTPException(status_code=500, detail="Failed to submit cancellation request") from e
         return _series_response(db_series, db)
     service = get_calendar_service(SCOPES)
-    result = _cancel_series(db_series, datetime.now(business_tz).date(), business_tz, db, service)
+    result = _cancel_series(db_series, datetime.now(business_tz).date(), business_tz, db, service, settings)
     return _series_response(result, db)
 
 
@@ -1539,7 +1481,7 @@ def approve_pending_request(request_id: int, db: Session = Depends(get_db), sett
     elif db_request.type == 'cancel_series':
         business_tz = ZoneInfo(settings.business_timezone)
         today = datetime.now(business_tz).date()
-        return _cancel_series(db_request.series, today, business_tz, db, service)
+        return _cancel_series(db_request.series, today, business_tz, db, service, settings)
     elif db_request.type == 'reschedule_series':
         booking_in = BookingReschedule(
             tutor_id=db_request.requested_tutor_id,

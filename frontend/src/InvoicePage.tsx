@@ -327,7 +327,7 @@ const PickModal = ({ invoice, onClose, onSaved }: {
     const [items, setItems] = useState<InvoiceItem[] | null>(null)
     // Refs, not ids: a virtual occurrence has no row yet, so there's nothing but its ref to send.
     const [refs, setRefs] = useState<string[]>(
-        invoice.lines.filter(l => l.booking_ref !== null).map(l => l.booking_ref!))
+        invoice.lines.filter(l => l.booking_id !== null).map(l => l.booking_id!))
     const [itemIds, setItemIds] = useState<number[]>(
         invoice.lines.filter(l => l.invoice_item_id !== null).map(l => l.invoice_item_id!))
     const [error, setError] = useState<string | null>(null)
@@ -341,14 +341,14 @@ const PickModal = ({ invoice, onClose, onSaved }: {
                 // it here would clip the first and last few hours. Every row shows its date, so the
                 // admin can see what they're ticking.
                 const query = new URLSearchParams({
-                    unbilled: 'true',
+                    billable: 'true',
                     payer_ids: String(invoice.payer_id),
                     page_size: '200',
                     time_max: new Date(Date.now() + 365 * 864e5).toISOString(),
                 })
                 const [bookingsRes, itemsRes] = await Promise.all([
                     fetch(`${API}/bookings/?${query}`),
-                    fetch(`${API}/invoice-items/?payer_id=${invoice.payer_id}&pending=true`),
+                    fetch(`${API}/invoice-items/?payer_id=${invoice.payer_id}&billable=true`),
                 ])
                 if (!bookingsRes.ok) throw new Error(extractError(await bookingsRes.json(), 'Failed to load sessions'))
                 if (!itemsRes.ok) throw new Error(extractError(await itemsRes.json(), 'Failed to load charges'))
@@ -366,14 +366,14 @@ const PickModal = ({ invoice, onClose, onSaved }: {
     // be merged back in or it would look addable rather than removable.
     const sessionRows = [
         ...invoice.lines
-            .filter(l => l.booking_ref !== null)
-            .map(l => ({ ref: l.booking_ref!, label: l.description, amount: l.amount, when: null as string | null, future: false })),
+            .filter(l => l.booking_id !== null)
+            .map(l => ({ ref: l.booking_id!, label: l.description, amount: l.amount, when: null as string | null, future: false })),
         ...(sessions ?? [])
-            .filter(b => !invoice.lines.some(l => l.booking_ref === b.id))
+            .filter(b => !invoice.lines.some(l => l.booking_id === b.id))
             .map(b => ({
                 ref: b.id,
                 label: `${b.attendee.first_name} ${b.attendee.last_name}`,
-                amount: b.would_bill,
+                amount: b.billable_amount,
                 when: new Date(b.start).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
                 future: new Date(b.start) > new Date(),
             })),

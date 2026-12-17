@@ -150,3 +150,39 @@ def test_delete_booking_link(client):
 
 def test_delete_booking_link_not_found(client):
     assert client.delete("/booking_links/9999").status_code == 404
+
+
+# --- RATE ---
+
+def _rate(client, unit="per_session", name="Session"):
+    return client.post("/rates/", json={"name": name, "amount": 80, "unit": unit, **(
+        {"included_minutes": 240, "overage_amount": 60} if unit == "per_month" else {}
+    )}).json()
+
+
+def _link_with_rate(client, rate_id, availability=None, slug="tutoring-session"):
+    payload = {**booking_link_tutoring, "slug": slug, "availability": availability or make_availability(client), "rate_id": rate_id}
+    return client.post("/booking_links/", json=payload)
+
+
+def test_a_link_takes_an_hourly_or_per_session_rate(client):
+    response = _link_with_rate(client, _rate(client)["id"])
+    assert response.status_code == 201, response.json()
+
+
+def test_a_link_refuses_a_missing_rate(client):
+    assert _link_with_rate(client, 9999).status_code == 404
+
+
+def test_a_link_refuses_a_monthly_rate(client):
+    assert _link_with_rate(client, _rate(client, "per_month", "Monthly")["id"]).status_code == 422
+
+
+def test_a_new_link_refuses_an_archived_rate_but_a_link_on_it_keeps_it(client):
+    rate = _rate(client)
+    availability = make_availability(client)
+    link = _link_with_rate(client, rate["id"], availability).json()
+    client.post(f"/rates/{rate['id']}/archive")
+    assert _link_with_rate(client, rate["id"], availability, slug="another").status_code == 409
+    update = {**booking_link_updated, "availability": availability, "rate_id": rate["id"]}
+    assert client.put(f"/booking_links/{link['id']}", json=update).status_code == 200

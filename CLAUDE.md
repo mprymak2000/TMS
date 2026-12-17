@@ -99,8 +99,8 @@ backend/
                    # inherits _Input (extra="forbid") — see "Strict request bodies" below
   initialize_database.py  # Local-only seed script (gitignored, real data) — see initialize_database.example.py for the committed template
   booking_utils.py # _ensure_occurrence / _ensure_occurrence_by_token — materializes a series occurrence on demand, idempotent
-  billing.py       # Sessions + invoice items -> invoice lines. booking_amount, billable() /
-                   # billable_item() (SQL filters), calendar_payers / due_subscription_cycles (what the
+  billing.py       # Sessions + invoice items -> invoice lines. booking_amount, billable_filter() /
+                   # billable_item_filter() (SQL filters), calendar_payers / due_subscription_cycles (what the
                    # jobs draft), the calendar and subscription drafts, switch_date (rate changes),
                    # set_invoice_lines (picking), money() at the Decimal boundary
   policy.py        # get_cancel_action / get_reschedule_action — reads a row's own frozen policy columns
@@ -128,8 +128,8 @@ backend/
     available_slots.py        # GET /available-slots — separate router, own prefix (see Key Business Logic below)
     bookings.py               # Full booking CRUD + Google Calendar integration
     invoices.py               # Invoice list/detail; drafts: POST /calendar (a cycle, many payers),
-                              # POST /subscription (one enrollment's cycle), POST / (ad hoc);
-                              # status (finalize, void), payment, line adjust/remove, PUT /lines;
+                              # POST /subscription (one enrollment's cycle), POST / (ad hoc, empty);
+                              # status (finalize, void), payment, line adjust/price/remove, PUT /lines;
                               # POST /{id}/refresh (apply the diff), GET /missed
     invoice_items.py          # Invoice items: amounts with no booking behind them, optionally for
                               # one attendee, dated by issued_at
@@ -266,7 +266,7 @@ Lessons are being retired (low priority); this still works but nothing new build
 - Route ordering: `/available-slots`, `/booking-series/{id}` must appear before `/{booking_id}` in bookings.py to avoid FastAPI matching literals as ints.
 - **Pagination (`GET /bookings/`, `GET /booking-series`, `GET /booking-series/{id}/occurrences`) — cursor-based, current behavior:**
   - `cursor` (opaque, base64) is the only pagination input besides `page_size`. `encode_cursor`/`decode_cursor` (`booking_utils.py`) pack `start` timestamp + `public_id` tiebreaker + a fingerprint of the filters/time-window the cursor was minted under; a cursor replayed against a different filter combination is rejected rather than silently returning a mismatched page.
-  - The materialized query seeks via the cursor's `(start, public_id)` tuple instead of re-fetching the whole window every call, then sorts and caps at `page_size + 1` in SQL (the merge can't consume more than that from either side). The one exception is `unbilled=true`, which drops rows in Python after the fetch and so can't cap first; `_virtual_occurrences`/`scoped_virtual_occurrences` start walking from the cursor instead of always from `series.dtstart`. Cost is `O(page_size)` regardless of depth.
+  - The materialized query seeks via the cursor's `(start, public_id)` tuple instead of re-fetching the whole window every call, then sorts and caps at `page_size + 1` in SQL (the merge can't consume more than that from either side). `billable=true` is the same plain path: the filter is all SQL (`billable_filter()`), and virtual occurrences are skipped (rows only, past only). `_virtual_occurrences`/`scoped_virtual_occurrences` start walking from the cursor instead of always from `series.dtstart`. Cost is `O(page_size)` regardless of depth.
   - Response carries `next_cursor` (null once exhausted), no `total`/`has_more`.
   - **`GET /contacts/` deliberately does NOT use a cursor** — it takes `search`/`sort`/`direction`/`page`/`page_size` and returns `{items, total}`. A cursor trades random access for cheap deep scroll, which is right for a time-ordered booking feed and wrong for a name-ordered roster: the client list is jumped around, shows a total, and is never scrolled to the end. Every ORDER BY appends `Contact.id` so a tie on the sort key can't drop or repeat a row across a page boundary, and `ix_contacts_name` keeps the default ordering off a filesort.
   - `GET /bookings/pages` is the separate, still-available `total`/page-number-returning endpoint (bounded `time_max`, `BookingPagedListResponse`) — kept for API completeness, not called by the frontend, which uses cursor-based Next/Prev everywhere.
@@ -278,6 +278,27 @@ Lessons are being retired (low priority); this still works but nothing new build
 - **Every time is an exact instant with a zone.** Stored as UTC (`DateTime(timezone=True)`), and every time the API accepts is `AwareDatetime`: one without a zone is a 422, never a guess (`tests/test_aware_times.py` covers every input). Booking create and reschedule take the slot's exact `start`/`end` and normalize them to UTC; there's no `timezone` field and no `Booking.timezone` or `BookingRequest.requested_timezone` column. The booking page's time zone picker is display only. Same shape as Cal.com (`start` "in ISO 8601 format in UTC timezone") and Calendly (`start_time` in UTC). Displays use the viewer's live-detected zone. Planned (see the roadmap): a person's zone for emails on `Contact`, newest booking wins (Cal.com's `attendee.timeZone`, Calendly's invitee `timezone`). The one deliberately naive value is `BookingSeries.dtstart`/`dtend`: business-local wall clock, see the Settings timezone note.
 - Manage links (`/manage-occurrence/:ref`, `/manage-series/:ref`) are keyed directly off `public_id` — no separate token concept. See the `public_id`/`resolve_ref` entries above.
 - `google_event_id` is non-nullable on `Booking` — a booking without a calendar event is a broken record.
+
+**Virtual occurrences: limitations.** An indefinite series stores a rule, not a list. An occurrence
+with no row is generated in memory ("virtual") wherever a read needs it, and only becomes a row on
+write intent (`_ensure_occurrence`) or when `extend_single_series` adds the next one. That gives:
+- **No invariant that past sessions are rows.** The extend job adds one occurrence per run, so while
+  the worker is down, past sessions stay virtual. No schedule can fix this: time passing writes
+  nothing, so a job, a chained `run_at` trigger or a rolling window of rows only make it rarer.
+- **So every write that reads past sessions as rows must make them first**, with
+  `materialize_past(db, settings, condition)` (`booking_utils.py`, idempotent). Today: both invoice
+  drafts, the calendar sweep (job and `POST /invoices/calendar`, before `calendar_payers`), ad hoc
+  invoice create, series cancel and series reschedule (before the rule is truncated: after, the
+  series is no longer indefinite and its virtual occurrences are never generated again), and the
+  extend job's own catch-up. **A new entry point that reads past rows needs the same call.**
+- **GETs never materialize.** The billable picker (`GET /bookings/?billable=true`) and the missed view
+  read rows only, so they're correct after a write above has run. That's why an ad hoc invoice starts
+  as an empty draft and the picker opens on it: creating the draft makes the rows.
+- **Deleted and not-yet-made look the same.** A missing row is generated again from the rule, so a
+  series occurrence can never be hard-deleted (`DELETE /bookings/{id}/permanent` 409s); cancelling
+  keeps the row.
+- **Billing is past only.** A future virtual occurrence never reaches an invoice.
+- A rolling window of rows (roadmap) would make the gap rare, not impossible; the calls above stay.
 
 **Schedule system**:
 - `Schedule` — belongs to a tutor (`tutor_id`), has a `name`, `is_default` flag, `timezone`, and a list of `ScheduleDay` rows. Name is unique per tutor (`UniqueConstraint("tutor_id", "name")`).
@@ -672,8 +693,8 @@ The series pair carries **no notice window** on purpose. "24 hours' notice" is a
 **Booking contact rules**: at least one email (student or parent) AND at least one phone required. Enforced at both router and DB (`CheckConstraint`) level.
 
 **Billing and invoicing** (`billing.py`) — **being redesigned.** The plan (the invoice redesign) is
-still in progress: the picker cleanup (Phase 4), the frontend (Phase 6) and the remaining tests
-(Phase 7) aren't done. What's below is the backend as built. Lines point at what they bill; bookings and items
+still in progress: the backend is built; the frontend (Phase 6) isn't, and `no_show` as a status is
+deferred. What's below is the backend as built. Lines point at what they bill; bookings and items
 know nothing about invoicing. This is the fourth design: refresh plus an `InvoiceAdjustment` table,
 write guards on sources, and a claim (`invoice_id` on bookings/items) were each built and torn out.
 The claim is why the current shape exists: it gave a booking two paths to its invoice, so every
@@ -718,6 +739,13 @@ Plus, above all of these, enrollments never reach into a closed month (before th
   (`POST /invoices/calendar` / `POST /invoices/subscription`), which ignores voided invoices.
 - **Nothing is swept across periods.** Sessions and invoice items belong to the period their date
   (`start` / `issued_at`) falls in. An ad-hoc invoice has no period, so it never stops a job.
+- **Danger: a session added for a date that's already billed.** Not reachable today (past bookings
+  are refused, and no route moves a session to another client), but it will be once the admin
+  direct-add allows past dates, and it needs handling then. Calendar sessions are covered: they land
+  in the missed view and go on a draft or an ad hoc invoice. For subscriptions there's a first
+  answer, not settled: the next subscription draft sweeps it in as an extra "(late)" line, outside
+  the allowance, unpriced until Set price (`_late_sessions`). Revisit with direct-add; it also has no
+  home after a subscription's final invoice.
 
 **Void means "this invoice was a mistake", never forgiveness.** It clears every line's pointer
 (`booking_id`, `invoice_item_id`, `enrollment_id`), so its sources are unbilled again and can be
@@ -758,7 +786,7 @@ covering `start`; its unit decides.
 |---|---|---|
 | Invoice | that enrollment's, one per cycle (anniversary of `started_at`): this cycle's fee + the previous cycle's sessions | the payer's calendar invoice for the month (all attendees), or ad hoc |
 | Price | fee line + each booking against `included_minutes`: $0, then overage; one crossing the limit splits | `charge ?? (covering enrollment ? its rate on that date : the booking's rate)` |
-| Found by | the subscription draft's own query | `billable()` — excludes subscription bookings |
+| Found by | the subscription draft's own query | `billable_filter()` — excludes subscription bookings |
 
 - **Past only.** Every sweep is `start < now`; only the subscription fee is billed ahead. Prepayment,
   if ever, is its own feature.
@@ -775,7 +803,7 @@ covering `start`; its unit decides.
   go on the calendar invoice. A family on a subscription only gets a small calendar invoice for one;
   to avoid it, attach the item to the subscribed client and it rides the subscription invoice.
   (Consolidated billing, one invoice per payer per period, would remove the question.)
-  `billable_item()` is the non-subscription filter.
+  `billable_item_filter()` is the non-subscription filter.
 - **Periods** are worked out in business time (`_month_bounds`, `_cycle_bounds`; months via
   `relativedelta`, so a 31st start falls on the last day of shorter months) and stored as UTC
   `DateTime(timezone=True)`. Display them in the business timezone, not the browser's.
@@ -789,8 +817,10 @@ automation skips it, a person asking gets a 409. Because the indexes ignore void
 voided period by hand works; the jobs skip it with their own check (`calendar_payers(skip_invoiced=True)`,
 and `due_subscription_cycles` counting every invoice).
 
-**Drafts.** `draft_calendar_invoice` and `draft_subscription_invoice` are the two sweeps; ad hoc is
-`POST /invoices/` with picked `booking_ids`/`item_ids`. `set_invoice_lines` (`PUT /invoices/{id}/lines`,
+**Drafts.** `draft_calendar_invoice` and `draft_subscription_invoice` are the two sweeps. Ad hoc is
+`POST /invoices/` with just a `payer_id`: it starts empty and lines are added with the picker
+(creating it makes the payer's past virtual sessions rows; see "Virtual occurrences: limitations").
+Finalize refuses an empty ad hoc invoice. `set_invoice_lines` (`PUT /invoices/{id}/lines`,
 the picker) takes the complete desired set — dropped lines are deleted, new ones built, unchanged ones
 keep their adjustments. **A subscription invoice's bookings and fee are fixed:** they're priced against
 each other, so unticking one would leave the split wrong. Only its charges can be picked or removed;
@@ -805,7 +835,23 @@ Corrections live on the line as `adjustment_amount` / `adjustment_percent` (null
 via CHECK), so `amount` is always the "was" and the adjusted total the "is". Checked against Stripe
 (`amount`), QuickBooks (`DiscountLineDetail`), Square (`OrderLineItemDiscount`, inline, not reusable)
 and Xero (`DiscountAmount`/`DiscountRate`, mutually exclusive); only Lago has a separate table, because
-it re-derives drafts.
+it re-derives drafts. `InvoiceLineResponse.booking_id` is the session's public id.
+
+**Unpriced sessions are shown and billed; only issuing waits for a price.** A calendar session with
+no `charge`, no covering enrollment and no rate on its link has no price (`booking_amount()` is None).
+It's never dropped: the picker lists it with `billable_amount: null`, drafts and the picker add it as
+a line with `amount` null, totals leave it out, and `InvoiceResponse.unpriced_count` counts them.
+Finalize 409s while any line is unpriced. Only calendar sessions can be unpriced: a subscription
+session is priced by the fee ($0 inside the allowance is a price) and an invoice item always has an
+amount.
+- **Set price** (`PUT /invoices/{id}/lines/{line_id}/price`) works on any session line on a calendar or
+  ad hoc draft, priced or not. It writes the session's `charge` and the line's `amount` together, so
+  the two agree and a redraft gives the same price, and drops the line's adjustment. Refused on a
+  subscription invoice (the fee covers it: use an adjustment or an invoice item) and on item lines.
+- **Adjust** is "this invoice only": the session keeps its price. Refused on an unpriced line.
+- **Losing a price is a change, not gone.** If a drafted session's price source disappears (charge
+  cleared, enrollment deleted or moved, link rate gone), the diff flags the line changed and Refresh
+  makes it unpriced. Deleting or moving an enrollment reprices its unbilled sessions from what's left.
 
 **Drift is detected, never silently fixed.** `draft_diff` compares every draft line with what drafting
 it fresh would give now, built from the same line builders as the drafts (`_calendar_lines`,
@@ -821,14 +867,14 @@ so everything a void released lands here), plus started subscription cycles with
 tabs' worth: calendar (the payer's month is invoiced) and subscriptions (the cycle that bills it is
 invoiced), and a `count` for the badge. An ad-hoc invoice has no period, so it never makes a month
 count as invoiced. Cleared by drafting the period by hand, adding to a draft, an ad-hoc invoice,
-comping, or deleting.
+comping, or deleting; a late subscription session clears when the next subscription draft takes it.
 
 **Cancelling never touches an invoice.** A cancelled booking bills only if it carries a `charge` (the
 late-cancel fee) on the calendar path; on a subscription it uses allowance. `is_no_show` is a record
 for reporting, never a billing input.
 
 **What's billable is a filter on the bookings collection, not an endpoint of its own.** The picker uses
-`GET /bookings/?unbilled=true&payer_ids=X` (renamed `billable` in Phase 4) and
+`GET /bookings/?billable=true&payer_ids=X` and
 `GET /invoice-items/?billable=true`. Stripe does the same (`?customer=X&pending=true` on invoice items).
 
 **Automation drafts, never finalizes.** `Settings.billing_automation_enabled` gates both jobs:
@@ -928,7 +974,9 @@ since the client roster is the only list that grows unboundedly with a practice'
 
 **Invoicing pages** (`Invoices.tsx`, `InvoicePage.tsx`, `Prices.tsx`, `Settings.tsx`) — **out of date
 with the backend until the invoice redesign's frontend pass:** they still call `/invoices/generate`
-with a period, use `pending=true`, and offer bill-ahead and virtual occurrences. Described as built:
+with a period, post ad hoc invoices with picked ids (the API now makes an empty draft first), offer
+bill-ahead and virtual occurrences, and don't handle unpriced lines (`amount` null), which `tsc`
+reports as type errors in `InvoicePage.tsx`. Described as built:
 - **Two create paths, deliberately different.** `GenerateModal` is the period sweep (a month, optionally
   narrowed to payers) and returns however many invoices it drafted. `CreateModal` is one payer ad-hoc:
   it loads their unbilled sessions and pending charges, **pre-ticks the delivered ones** and leaves
@@ -936,7 +984,7 @@ with a period, use `pending=true`, and offer bill-ahead and virtual occurrences.
   this it posted blind and a payer with only future bookings got a 409 saying there was nothing to bill.
 - **Everything keyed on refs, not ids.** A row in the picker may be a virtual occurrence with no row
   behind it, so its `id` is the composite `{series}:{ts}` ref. `PickModal` merges lines already on the
-  invoice (by `booking_ref`) with the unbilled list, since the list only holds what's unclaimed.
+  invoice (by `booking_id`, the session's public id) with the unbilled list, since the list only holds what's unclaimed.
 - `PickModal` asks for **one wide time window**, not the invoice's own period: a period is stored in
   business time and the browser doesn't know that zone, so deriving UTC bounds here would clip the
   first and last hours of the month.

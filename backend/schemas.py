@@ -3,7 +3,6 @@ from datetime import UTC, date, time, datetime
 from typing import Annotated, Literal
 
 from policy import get_cancel_action, get_reschedule_action, minutes_until
-from billing import line_charged_amount
 
 #todo: consider patch instead of put for updates, as it allows for partial updates and is more flexible but more complex to implement. put requires the entire object to be sent, which can be simpler but less efficient for updates that only change a few fields.
 #todo: tutor_payout divides by the enrollment rate when a cancelled lesson has a fee_override — guard against rate 0 and rate None.
@@ -737,10 +736,9 @@ class BookingResponse(BaseModel):
     cancel_notice_minutes: int | None = None
     reschedule_mode: str
     reschedule_notice_minutes: int | None = None
-    # Set only by GET /bookings/?unbilled=true — what this session would bill if put on an invoice
-    # now. None everywhere else; not a computed_field, since a virtual occurrence has no price/rate
-    # relationship on the response to compute it from.
-    would_bill: float | None = None
+    # Set only by GET /bookings/?billable=true: what it would bill now (booking_amount). Null there
+    # means unpriced; null everywhere else means not asked.
+    billable_amount: float | None = None
 
     # On the schema, not the model, so virtual occurrences get it too — they're built in memory and
     # never have a row to read a property off.
@@ -997,10 +995,8 @@ class SubscriptionInvoiceCreate(_Input):
 
 
 class AdHocInvoiceCreate(_Input):
-    """An ad-hoc invoice for one payer: no cycle, just the sessions (refs) and invoice items picked."""
+    """An ad-hoc draft for one payer. Starts empty; lines are added with PUT /invoices/{id}/lines."""
     payer_id: int
-    booking_ids: list[str] = []
-    item_ids: list[int] = []
 
 
 class InvoiceStatusUpdate(_Input):
@@ -1014,13 +1010,6 @@ class InvoicePaymentUpdate(_Input):
     payment_status: Literal["unpaid", "paid"]
 
 
-class BookingRefOnly(BaseModel):
-    """Just enough of a Booking to name it. Lets an invoice line expose its booking's ref without
-    pulling the whole BookingResponse (which needs policy, contacts and a computed verdict)."""
-    model_config = ConfigDict(from_attributes=True)
-
-    public_id: str
-
 
 class InvoiceLineResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -1028,32 +1017,25 @@ class InvoiceLineResponse(BaseModel):
     id: int
     # Frozen at generation, not read through the FKs below — a sent invoice says what was billed then.
     description: str
-    amount: float
+    amount: float | None  # null: unpriced
     adjustment_amount: float | None = None
     adjustment_percent: float | None = None
     enrollment_id: int | None = None
-    booking_id: int | None = None
+    # The session's public id, so the picker can send this line back as still-selected. Null once
+    # the session is gone or the invoice was voided.
+    booking_id: str | None = Field(default=None, validation_alias="booking_public_id")
+    # The session's times when the line was made
+    booking_start: datetime | None = None
+    booking_end: datetime | None = None
     invoice_item_id: int | None = None
-    # The booking's ref, so the picker can send this line back as still-selected. Null once the
-    # booking is gone (series cancel hard-deletes), same as booking_id.
-    booking_row: BookingRefOnly | None = Field(default=None, validation_alias="booking", exclude=True)
-
-    @computed_field
-    @property
-    def charged_amount(self) -> float:
-        return line_charged_amount(self)
-
-    @computed_field
-    @property
-    def booking_ref(self) -> str | None:
-        return self.booking_row.public_id if self.booking_row else None
+    charged_amount: float | None  # InvoiceLine.charged_amount; null while unpriced
 
 
 class DiffLine(BaseModel):
     """One side of a diff entry. line_id is null for a line that doesn't exist yet (new)."""
     line_id: int | None = None
     description: str
-    amount: float
+    amount: float | None  # null: unpriced
     booking_start: datetime | None = None
     booking_end: datetime | None = None
 
@@ -1099,6 +1081,12 @@ class InvoiceResponse(BaseModel):
     # Drafts only, and only on GET /invoices/{id} (too costly for the list)
     diff: InvoiceDiffResponse | None = None
 
+    @computed_field
+    @property
+    def unpriced_count(self) -> int:
+        """Lines still needing a price; finalize refuses until it's 0. The total leaves them out."""
+        return sum(1 for line in self.lines if line.amount is None)
+
 
 class InvoiceRefreshResponse(BaseModel):
     invoice: InvoiceResponse
@@ -1122,6 +1110,11 @@ class InvoiceLineAdjustmentInput(_Input):
         if self.adjustment_amount is not None and self.adjustment_percent is not None:
             raise ValueError("adjustment_amount and adjustment_percent are mutually exclusive")
         return self
+
+
+class InvoiceLinePriceInput(_Input):
+    """A session line's new price. Becomes the session's charge too."""
+    price: float = Field(ge=0)
 
 
 class InvoiceCandidate(BaseModel):

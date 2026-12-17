@@ -427,6 +427,13 @@ Concrete bugs, missing logic, and planned improvements — not yet implemented.
 
 ### Backend
 
+- **Keep a rolling window of occurrence rows, not one.** Today an indefinite series keeps only the next upcoming occurrence as a row (`extend_single_series` adds one per run), so if the worker is down, past sessions stay virtual. Billing reads rows only, so every billing entry point repairs this first with `materialize_past` (both drafts, the calendar sweep, ad hoc create, series cancel and reschedule). Keeping every occurrence from now to ~52 weeks ahead as rows makes that rare (only after months of downtime) but not impossible: an indefinite series can't have every occurrence as a row, so the `materialize_past` calls stay the guarantee. Not just "change 1 to 52":
+  - `extend_single_series`: top up to the horizon, not one ahead.
+  - Indefinite series create and `_reschedule_series`: create the window at creation, not occurrence 1.
+  - Tests that count rows for an indefinite series (`_all_bookings()` in `test_bookings.py`).
+  - Docs: CLAUDE.md's "sparse rolling window" and `tasks.py`'s "Steady state: 1 upcoming row per series".
+  - Series `PUT` already bulk-updates every occurrence row, so wiring edits still reach the pre-made ones. Virtual occurrences beyond the window keep working as today.
+
 - **~~Input datetimes should be `AwareDatetime`.~~ Done.** Every time input is `AwareDatetime` (a 422 without a zone; `tests/test_aware_times.py`), booking create and reschedule included: they take the slot's exact `start`/`end`, and `timezone` and `_convert_to_utc` are gone. The naive-datetime guards, `sqlite_where=` and every SQLite comment are gone too; tests run on Postgres. **The live booking page is broken until the Phase 6 frontend pass**: it still sends a wall time plus `timezone`, which now 422s. It should send the picked slot's own `start`/`end` (they arrive from `/available-slots/` as UTC instants); the picker stays for display.
 
 - **Split booking creation from series creation — `BookingCreate` vs `BookingSeriesCreate`, own endpoints.** Today `POST /bookings/` does both: it branches on `link.recurring` and either inserts one row or a `BookingSeries` plus N occurrences, off one schema carrying `recur_until`/`recur_count` that are meaningless for half its callers. **The read side already draws this line** — `GET /booking-series` and `GET /bookings/` are separate endpoints returning separate entities — so the write side reusing one schema is the inconsistency, not the split. A booking and a series are different things; that bookings can *originate* from either a standalone create or a series is fine and expected (it's what the timeline view merges).

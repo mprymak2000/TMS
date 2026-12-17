@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, time, timedelta
 import hashlib
 import json
 from zoneinfo import ZoneInfo
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from models import Booking, BookingSeries, BookingLink, BookingLinkAvailability, BookingType, Contact, ContactManager, Tutor, FREQ_DAYS
@@ -307,6 +307,25 @@ def _ensure_occurrence(series: BookingSeries, start_utc: datetime, db: Session, 
     db.flush()
     db.refresh(new_booking)
     return new_booking
+
+
+def materialize_past(db: Session, settings, condition: ColumnElement[bool] | None = None) -> None:
+    """Make a row for every past occurrence that is still virtual, in the indefinite series matching
+    `condition` (e.g. `BookingSeries.payer_id == 5`; none means every series). Bounded series need
+    none: every occurrence was made at creation.
+
+    Billing reads rows only, and a past occurrence stays virtual while the extend job is behind
+    (it adds one occurrence per run). Called by writes only: the extend job, the invoice drafts,
+    and series cancel / reschedule. Never by a GET. Idempotent."""
+    now = datetime.now(UTC)
+    series_query = select(BookingSeries).where(indefinite_series_filter())
+    if condition is not None:
+        series_query = series_query.where(condition)
+    for series in db.scalars(series_query).all():
+        virtual = _virtual_occurrences(series, None, now, None, settings)  # walks dtstart -> today
+        for occurrence in virtual:
+            if occurrence.start < now:  # the walk stops at the end of today, not at now
+                _ensure_occurrence(series, occurrence.start, db, settings)
 
 
 ## -------------- BookingLink status guards -------------- ##
@@ -785,7 +804,7 @@ def _filters_fingerprint(
     include_cancelled,
     series_id: str | None = None,
     payer_ids=None,
-    unbilled: bool = False,
+    billable: bool = False,
 ) -> str:
     """Compute a fingerprint of everything the current query is scoped to, to be included in the cursor for pagination. This allows the
     backend to detect when a cursor is being used against a different query than it was generated for, and reject
@@ -806,7 +825,7 @@ def _filters_fingerprint(
         "include_cancelled": include_cancelled,
         "series_id": series_id,
         "payer_ids": sorted(payer_ids or []),
-        "unbilled": unbilled,
+        "billable": billable,
     }, sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
@@ -824,7 +843,7 @@ def encode_cursor(
     include_cancelled: bool,
     series_id: str | None = None,
     payer_ids=None,
-    unbilled: bool = False,
+    billable: bool = False,
 ) -> str:
     """Encode a cursor for pagination. Opaque token wrapping containing start timestamp, public_id tiebreaker and filter fingerprint"""
     fingerprint = _filters_fingerprint(
@@ -838,7 +857,7 @@ def encode_cursor(
         include_cancelled,
         series_id,
         payer_ids,
-        unbilled,
+        billable,
     )
     payload = {"start": int(start.timestamp()), "public_id": public_id, "fingerprint": fingerprint}
     raw = json.dumps(payload, separators=(",", ":")).encode()
@@ -858,7 +877,7 @@ def decode_cursor(
     include_cancelled,
     series_id: str | None = None, # only used when getting occurrences of a series
     payer_ids=None,
-    unbilled: bool = False,
+    billable: bool = False,
 ) -> tuple[datetime, str]:
     """Decode a cursor for pagination. Extract start timestamp, public_id tiebreaker and filter fingerprint from opaque token"""
     try:
@@ -879,7 +898,7 @@ def decode_cursor(
         include_cancelled,
         series_id,
         payer_ids,
-        unbilled,
+        billable,
     )
     if fingerprint != expected_fingerprint:
         raise HTTPException(status_code=400, detail="Cursor does not match current filters")

@@ -274,14 +274,14 @@ const CreateModal = ({ onClose, onCreated }: { onClose: () => void; onCreated: (
         ;(async () => {
             try {
                 const query = new URLSearchParams({
-                    unbilled: 'true',
+                    billable: 'true',
                     payer_ids: String(payerId),
                     page_size: '200',
                     time_max: new Date(Date.now() + 365 * 864e5).toISOString(),
                 })
                 const [bookingsRes, itemsRes] = await Promise.all([
                     fetch(`${API}/bookings/?${query}`),
-                    fetch(`${API}/invoice-items/?payer_id=${payerId}&pending=true`),
+                    fetch(`${API}/invoice-items/?payer_id=${payerId}&billable=true`),
                 ])
                 if (!bookingsRes.ok) throw new Error(extractError(await bookingsRes.json(), 'Failed to load sessions'))
                 if (!itemsRes.ok) throw new Error(extractError(await itemsRes.json(), 'Failed to load charges'))
@@ -305,7 +305,7 @@ const CreateModal = ({ onClose, onCreated }: { onClose: () => void; onCreated: (
         set(list.includes(key) ? list.filter(x => x !== key) : [...list, key])
 
     const selectedTotal =
-        (sessions ?? []).filter(b => refs.includes(b.id)).reduce((sum, b) => sum + (b.would_bill ?? 0), 0)
+        (sessions ?? []).filter(b => refs.includes(b.id)).reduce((sum, b) => sum + (b.billable_amount ?? 0), 0)
         + (items ?? []).filter(i => itemIds.includes(i.id)).reduce((sum, i) => sum + i.amount, 0)
 
     const submit = async () => {
@@ -357,7 +357,7 @@ const CreateModal = ({ onClose, onCreated }: { onClose: () => void; onCreated: (
                                         {future && <span className="ml-1.5 text-xs text-amber-600">not yet delivered</span>}
                                     </span>
                                     <span className="text-gray-500 text-xs">
-                                        {b.would_bill === null ? 'unpriced' : money(b.would_bill)}
+                                        {b.billable_amount === null ? 'unpriced' : money(b.billable_amount)}
                                     </span>
                                 </label>
                             )

@@ -2,6 +2,7 @@ from sqlalchemy import Column, Integer, String, Float, Numeric, Boolean, Date, T
 from sqlalchemy.orm import relationship, backref
 from database import Base
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal
 from uuid import uuid4
 
 # todo: factor out repeated CheckConstraint shapes into helpers (ie the amount/unit trio written
@@ -789,7 +790,8 @@ class InvoiceLine(Base):
     # delete, and drafts are deleted first. A safety net only.
     enrollment_id = Column(Integer, ForeignKey("enrollments.id", ondelete="SET NULL"), nullable=True)
     description = Column(String, nullable=False)
-    amount = Column(Numeric(10, 2), nullable=False)
+    # Null: unpriced (a calendar session with no charge, enrollment or link rate). Finalize waits for a price.
+    amount = Column(Numeric(10, 2), nullable=True)
     # The booking's start and end when the line was made.
     booking_start = Column(DateTime(timezone=True), nullable=True)
     booking_end = Column(DateTime(timezone=True), nullable=True)
@@ -803,6 +805,18 @@ class InvoiceLine(Base):
     @property
     def booking_public_id(self) -> str | None:
         return self.booking.public_id if self.booking else None
+
+    @property
+    def charged_amount(self) -> Decimal | None:
+        """What the line actually costs: amount plus whichever adjustment is set, never both. None
+        while unpriced."""
+        if self.amount is None:
+            return None
+        if self.adjustment_amount is not None:
+            return self.amount + self.adjustment_amount
+        if self.adjustment_percent is not None:
+            return self.amount * (1 - self.adjustment_percent / 100)
+        return self.amount
 
 
 class InvoiceItem(Base):

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from billing import billable_item
+from billing import billable_item_filter
 from database import get_db
 from models import Contact, Invoice, InvoiceItem, InvoiceLine
 from schemas import InvoiceItemInput, InvoiceItemResponse
@@ -36,7 +36,7 @@ def list_items(
     if payer_id is not None:
         query = query.filter(InvoiceItem.payer_id == payer_id)
     if billable:
-        query = query.filter(billable_item())
+        query = query.filter(billable_item_filter())
     return query.order_by(InvoiceItem.issued_at.desc()).all()
 
 

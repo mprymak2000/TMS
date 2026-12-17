@@ -2,9 +2,11 @@ from datetime import date, datetime, timedelta, UTC
 from uuid import uuid4
 import time
 from unittest.mock import patch, MagicMock
-from conftest import TestingSessionLocal
+import pytest
+from conftest import TestingSessionLocal, series_rows
 from booking_utils import _ensure_occurrence
-from models import Booking, BookingSeries, Settings
+from models import Booking, BookingSeries, Settings, Tutor
+from tasks import extend_single_series
 from schemas import BookingResponse
 from routers.bookings import PAGE_SIZE, DEFAULT_PAGE_SIZE
 
@@ -2432,12 +2434,11 @@ def test_series_level_policy_is_independent_of_occurrence_policy(client):
     assert series["cancel_action"] == "request", "the whole series needs approval"
 
 
-def test_unbilled_cursor_round_trips(client):
-    """Regression test: the main branch's next_cursor must carry payer_ids/unbilled in its
-    fingerprint. Minted without them, decode_cursor rejects the cursor it just handed out, so an
-    unbilled list longer than one page could never be paged past the first."""
+def test_billable_cursor_round_trips(client):
+    """Regression test: the main branch's next_cursor must carry payer_ids/billable in its
+    fingerprint. Minted without them, decode_cursor rejects the cursor it just handed out, so a
+    billable list longer than one page could never be paged past the first."""
     tutor, availability = make_tutor_with_schedule(client)
-    # Priced, or booking_amount returns None and the unbilled filter drops both rows.
     rate = client.post("/rates/", json={"name": "Session", "amount": 80, "unit": "per_session"}).json()
     link = client.post("/booking_links/", json={
         **booking_link_standalone, "availability": availability, "rate_id": rate["id"],
@@ -2455,7 +2456,7 @@ def test_unbilled_cursor_round_trips(client):
         db.commit()
 
     time_min = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = f"/bookings/?time_min={time_min}&unbilled=true&payer_ids={payer_id}&page_size=1"
+    base = f"/bookings/?time_min={time_min}&billable=true&payer_ids={payer_id}&page_size=1"
     page1 = client.get(base).json()
     assert len(page1["items"]) == 1
     assert page1["next_cursor"] is not None
@@ -2465,6 +2466,39 @@ def test_unbilled_cursor_round_trips(client):
     body = page2.json()
     assert len(body["items"]) == 1
     assert body["items"][0]["id"] != page1["items"][0]["id"]
+
+
+def _past_session(link, tutor, payer, **fields):
+    """A session last week, built as rows (no calendar call)."""
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(days=7)
+    with TestingSessionLocal() as db:
+        booking = Booking(
+            tutor_id=tutor["id"], booking_link_id=link["id"], payer_id=payer["id"], attendee_id=payer["id"],
+            start=start, end=start + timedelta(hours=1), google_event_id=f"evt-{uuid4().hex[:8]}", **fields,
+        )
+        db.add(booking)
+        db.commit()
+        return booking.public_id
+
+
+def _billable(client, payer):
+    return client.get(f"/bookings/?billable=true&payer_ids={payer['id']}").json()["items"]
+
+
+def test_the_billable_list_prices_each_session(client, link, tutor, payer):
+    _past_session(link, tutor, payer, rate_id=link["rate_id"])
+    assert [b["billable_amount"] for b in _billable(client, payer)] == [80]
+
+
+def test_an_unpriced_session_is_listed_not_dropped(client, link, tutor, payer):
+    ref = _past_session(link, tutor, payer)  # no rate, no charge, not enrolled
+    assert [(b["id"], b["billable_amount"]) for b in _billable(client, payer)] == [(ref, None)]
+
+
+def test_a_cancelled_session_with_a_charge_is_billable(client, link, tutor, payer):
+    ref = _past_session(link, tutor, payer, status="cancelled", charge=30)
+    _past_session(link, tutor, payer, status="cancelled")  # no charge: forgiven, not billable
+    assert [(b["id"], b["billable_amount"]) for b in _billable(client, payer)] == [(ref, 30)]
 
 
 def test_business_timezone_is_locked_while_a_series_runs(client):
@@ -2514,3 +2548,46 @@ def test_an_invalid_business_timezone_is_rejected(client):
         "business_timezone": "Mars/Olympus_Mons", "billing_automation_enabled": False,
     })
     assert r.status_code == 422
+
+
+# ── PAST SESSIONS STILL VIRTUAL (the extend job fell behind) ──────────────────
+
+def _empty_calendar():
+    service = MagicMock()
+    service.events().instances().execute.return_value = {"items": []}
+    service.events().insert().execute.return_value = {"id": "evt-new"}
+    return service
+
+
+def test_the_billable_list_makes_no_rows(client, payer, virtual_series):
+    client.get(f"/bookings/?billable=true&payer_ids={payer['id']}")
+    assert series_rows(virtual_series["id"]) == []
+
+
+def test_cancelling_a_series_keeps_its_past_sessions(client, virtual_series):
+    with patch("routers.bookings.get_calendar_service", return_value=_empty_calendar()):
+        response = client.delete(f"/bookings/booking-series/{virtual_series['public_id']}")
+    assert response.status_code == 200, response.json()
+    assert len(series_rows(virtual_series["id"])) == virtual_series["past"]
+
+
+def test_rescheduling_a_series_keeps_its_past_sessions(client, tutor, virtual_series):
+    start = (datetime.now(UTC) + timedelta(days=3)).replace(minute=0, second=0, microsecond=0)
+    body = {"tutor_id": tutor["id"], "start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()}
+    with patch("routers.bookings.get_calendar_service", return_value=_empty_calendar()):
+        response = client.post(f"/bookings/booking-series/{virtual_series['public_id']}/reschedule", json=body)
+    assert response.status_code == 200, response.json()
+    assert len(series_rows(virtual_series["id"])) == virtual_series["past"]
+
+
+@pytest.mark.parametrize("tutor_active", [True, False])
+def test_the_extend_job_catches_up_every_missed_week(client, tutor, virtual_series, tutor_active):
+    with TestingSessionLocal() as db:
+        db.get(Tutor, tutor["id"]).is_active = tutor_active
+        db.commit()
+    with patch("tasks.SessionLocal", TestingSessionLocal):
+        extend_single_series(virtual_series["id"])
+    rows = series_rows(virtual_series["id"])
+    upcoming = [b for b in rows if b.start > datetime.now(UTC)]
+    assert len(rows) - len(upcoming) == virtual_series["past"]
+    assert len(upcoming) == (1 if tutor_active else 0)  # an inactive tutor gets no new future session

@@ -40,7 +40,7 @@ def _list_row(contact: Contact) -> ContactListResponse:
     return ContactListResponse(
         **ContactResponse.model_validate(contact).model_dump(),
         created=contact.created,
-        # The open stint only. Past ones are read through /contacts/{id}/enrollments.
+        # The enrollment covering now only. All of them: GET /enrollments/?contact_ids=
         enrollment=EnrollmentResponse.model_validate(contact.current_enrollment) if contact.current_enrollment else None,
     )
 
