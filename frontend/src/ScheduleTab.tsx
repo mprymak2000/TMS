@@ -388,8 +388,9 @@ const ScheduleTab = () => {
         // isn't replaced by a spinner; only genuinely-changed rows re-render.
         silent?: boolean
     } = {}) => {
-        const timeMin = dateFrom ? `${dateFrom}T00:00:00` : undefined
-        const timeMax = dateTo ? `${dateTo}T23:59:59` : undefined
+        // The viewer's own day bounds, as instants with a zone (the API refuses a time without one)
+        const timeMin = dateFrom ? new Date(`${dateFrom}T00:00:00`).toISOString() : undefined
+        const timeMax = dateTo ? new Date(`${dateTo}T23:59:59`).toISOString() : undefined
         // Canonical order in which data is fetched from backend for a bounded page
         // `order` (state) only controls the client-side display sort of the already-fetched page
         const fetchOrder = 'asc'

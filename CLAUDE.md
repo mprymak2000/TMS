@@ -156,10 +156,9 @@ frontend/
     RequestsTab.tsx    # /bookings/requests — pending-request cards, approve/deny modal
     Clients.tsx        # /clients — the contact roster: dense table, URL-backed search/sort/page/filters,
                        # row click opens the side panel; create modal only (edit lives in the panel)
-    ClientDetail.tsx   # Panel content: read-only identity + enrollment + relationships, Edit flips to one
-                       # form; dots menu for deletes. STALE: still reads and writes the old enrollment
-                       # shape (flat rate/rate_unit, started_on, nested PUT), so it shows no
-                       # enrollments against the current API. Rewritten in Phase 6
+    ClientDetail.tsx   # Panel content: contact (its own form and Save), enrollment card (rate, scheduled
+                       # change + undo, cancel / uncancel or end and edit dates, change rate, delete),
+                       # next and past enrollments, relationships; enroll and add-invoice-item modals
     SidePanel.tsx      # Generic overlay shell: fixed, full height, floats over the content shell's right
                        # edge with the same 12px inset (Cal.com shape); knows nothing about its contents,
                        # the bookings panel will reuse it
@@ -174,11 +173,17 @@ frontend/
     Tutors.tsx         # Tutors admin page: cards list, calendar_id + check_calendar_conflicts inline edit
     ManageOccurrence.tsx # Standalone page at /manage-occurrence/:token — customer email-link cancel/reschedule for one occurrence
     ManageSeries.tsx   # Standalone page at /manage-series/:token — customer email-link cancel/reschedule for a whole series
-    Invoices.tsx       # /invoices — list, GenerateModal (period sweep), CreateModal (one payer: ticks
-                       # their unbilled sessions and pending charges, future ones left unticked)
-    InvoicePage.tsx    # /invoices/:id — lines with was/now, AdjustModal (flat or percent), PickModal
-                       # (edit membership via PUT /lines), finalize / void / delete / payment
-    Prices.tsx         # /prices — the old catalog page. STALE: the backend is /rates now (Phase 6)
+    Invoices.tsx       # /invoices — list, GenerateModal (draft a month), CreateModal (empty ad hoc
+                       # draft, then the picker), MissedModal (badge; calendar / subscription tabs)
+    InvoicePage.tsx    # /invoices/:id — lines with was/now and "needs a price", diff banner + Refresh,
+                       # finalize held until clean and priced, PickModal, PriceModal, AdjustModal,
+                       # void / delete / payment, "Draft this period again" on a voided period invoice
+    Rates.tsx          # /rates — the rate catalog: create, rename, archive / unarchive, change price
+                       # (archive, create under the same name, move ticked clients from a date)
+    RateSelect.tsx     # Rate select with "+ New rate" (and "Custom" for one client), rate labels; used
+                       # by the enrollment and change-rate forms and the link editor
+    useBusinessTimezone.ts # Business timezone from /settings/, plus billing date helpers (show and pick
+                       # dates in that zone, startOfDayIn for what the API takes)
     Settings.tsx       # /settings — business timezone + billing automation switch, dirty-gated Save
     Toast.tsx / useToast.ts # Shared toast notification component + hook
     utils.ts           # Shared helpers: formatDate/formatTime, extractError, tutorBubbleClass/tutorInitials
@@ -227,7 +232,8 @@ Lessons are being retired (low priority); this still works but nothing new build
 
 **Booking system** (`routers/bookings.py`):
 - `POST /bookings/` — creates Google Calendar event first, then DB record atomically. Recurring event types: creates one RRULE Google Calendar event + one `BookingSeries` row + one `Booking` row per occurrence (generated inline via a loop). Standalone: one event + one `Booking` row. If DB fails, compensating delete on Calendar. If compensating delete also fails, logs warning.
-- `PUT /bookings/{id}` — contact-info-only update (student/parent name, email, phone, is_no_show). No Google Calendar calls. Plain DB write. `is_no_show=True` is how no-show is recorded — no separate PATCH endpoint.
+- `PUT /bookings/{id}` — plain-column update (charge, kind label, governing link, policy). No Google Calendar calls.
+- `POST /bookings/{id}/no-show` / `DELETE .../no-show` — mark or undo a no-show: `status` goes `confirmed` ↔ `no_show`. Only a session that has started; refused while it's on a finalized invoice. A no-show stays on the timeline and bills like `confirmed` (full price, or allowance on a subscription); forgiving one is undo, then cancel.
 - `POST /bookings/{booking_id}/reschedule` — atomic saga: for series bookings, patches specific RRULE instance via `events().instances()`; for standalone, creates new event + deletes old. Inserts new `Booking` row, soft-deletes old (`status='rescheduled'`, `rescheduled_to=new_id`).
 - `DELETE /bookings/{id}` — soft-delete one occurrence (`status='cancelled'`). For series: patches specific RRULE instance cancelled via `events().instances()`. For standalone: deletes calendar event.
 - `DELETE /bookings/{id}/permanent` — hard delete with optional `cascade` param to also delete predecessor (booking that `rescheduled_to` this one).
@@ -692,9 +698,7 @@ The series pair carries **no notice window** on purpose. "24 hours' notice" is a
 
 **Booking contact rules**: at least one email (student or parent) AND at least one phone required. Enforced at both router and DB (`CheckConstraint`) level.
 
-**Billing and invoicing** (`billing.py`) — **being redesigned.** The plan (the invoice redesign) is
-still in progress: the backend is built; the frontend (Phase 6) isn't, and `no_show` as a status is
-deferred. What's below is the backend as built. Lines point at what they bill; bookings and items
+**Billing and invoicing** (`billing.py`). The invoice redesign is built, backend and frontend. Lines point at what they bill; bookings and items
 know nothing about invoicing. This is the fourth design: refresh plus an `InvoiceAdjustment` table,
 write guards on sources, and a claim (`invoice_id` on bookings/items) were each built and torn out.
 The claim is why the current shape exists: it gave a booking two paths to its invoice, so every
@@ -870,8 +874,8 @@ count as invoiced. Cleared by drafting the period by hand, adding to a draft, an
 comping, or deleting; a late subscription session clears when the next subscription draft takes it.
 
 **Cancelling never touches an invoice.** A cancelled booking bills only if it carries a `charge` (the
-late-cancel fee) on the calendar path; on a subscription it uses allowance. `is_no_show` is a record
-for reporting, never a billing input.
+late-cancel fee) on the calendar path; on a subscription it uses allowance. A `no_show` bills like
+`confirmed`, so it never needs a `charge`.
 
 **What's billable is a filter on the bookings collection, not an endpoint of its own.** The picker uses
 `GET /bookings/?billable=true&payer_ids=X` and
@@ -972,26 +976,29 @@ since the client roster is the only list that grows unboundedly with a practice'
   `confirming`, and surface the backend's 409 text rather than a generic failure — a contact with
   bookings or dependents is RESTRICTed, so the conflict is the *expected* answer.
 
-**Invoicing pages** (`Invoices.tsx`, `InvoicePage.tsx`, `Prices.tsx`, `Settings.tsx`) — **out of date
-with the backend until the invoice redesign's frontend pass:** they still call `/invoices/generate`
-with a period, post ad hoc invoices with picked ids (the API now makes an empty draft first), offer
-bill-ahead and virtual occurrences, and don't handle unpriced lines (`amount` null), which `tsc`
-reports as type errors in `InvoicePage.tsx`. Described as built:
-- **Two create paths, deliberately different.** `GenerateModal` is the period sweep (a month, optionally
-  narrowed to payers) and returns however many invoices it drafted. `CreateModal` is one payer ad-hoc:
-  it loads their unbilled sessions and pending charges, **pre-ticks the delivered ones** and leaves
-  future ones ticked-off with a "not yet delivered" note, so collecting ahead is one click. Before
-  this it posted blind and a payer with only future bookings got a 409 saying there was nothing to bill.
-- **Everything keyed on refs, not ids.** A row in the picker may be a virtual occurrence with no row
-  behind it, so its `id` is the composite `{series}:{ts}` ref. `PickModal` merges lines already on the
-  invoice (by `booking_id`, the session's public id) with the unbilled list, since the list only holds what's unclaimed.
-- `PickModal` asks for **one wide time window**, not the invoice's own period: a period is stored in
-  business time and the browser doesn't know that zone, so deriving UTC bounds here would clip the
-  first and last hours of the month.
-- Line edits go through `AdjustModal` (flat / percent / clear) and show "was $X, now $Y" straight off
-  `amount` vs `charged_amount` — no history to look up, because `amount` is never overwritten.
-- `Prices.tsx` has no plain edit: a price row is immutable, so the only action is `RaiseModal`, which
-  shows `/usage` counts and a checkbox per client to grandfather them off the repoint.
+**Invoicing pages** (`Invoices.tsx`, `InvoicePage.tsx`, `Rates.tsx`, `ClientDetail.tsx`):
+- **Billing dates are shown and picked in the business timezone** (`useBusinessTimezone`), never the
+  browser's: periods are worked out in business time, so a browser zone would shift month edges.
+  A picked date goes to the API as that zone's midnight (`startOfDayIn`).
+- **Two create paths.** "Draft a month" is `POST /invoices/calendar` for a month (the same as the job;
+  a voided month is drafted again). "New invoice" makes an empty ad hoc draft for one payer and opens
+  the picker on it (`?pick=1`), since creating the draft is what makes past virtual sessions rows.
+- **The picker lists rows only**: past, billable sessions (`billable=true`, with `billable_amount`,
+  "needs a price" when null) and billable invoice items, merged with what's already on the invoice
+  (by `booking_id`, the session's public id). Calendar and ad hoc invoices only; a subscription
+  invoice's sessions are fixed.
+- **The invoice page reads the diff from GET** (drafts only), shows a banner ("Refresh will add 2,
+  remove 1, update 3") and flags the affected lines. Finalize is disabled with the reason: out of
+  date, lines needing a price, or an empty ad hoc invoice. Every write reloads through GET, since
+  writes don't carry the diff.
+- **Set price vs Adjust**: Set price (session lines on calendar / ad hoc drafts, and late lines on a
+  subscription draft) changes the session's own price; Adjust (flat / percent / clear) is this
+  invoice only and shows "was $X, now $Y" off `amount` vs `charged_amount`.
+- **Missed** is a badge on the Invoices page opening two tabs: calendar (bill ad hoc per payer) and
+  subscriptions (draft a cycle with no invoice; late sessions wait for the next subscription draft).
+- **Rates** have no plain edit: amounts never change. "Change price" archives the old rate, creates
+  the new one under its name, and moves the ticked clients to it from a date; links on the old rate
+  are listed, since they're changed on the link.
 
 **Form state lives in the form, not the parent** (`PolicyModal.tsx`). A half-edited draft nobody else
 reads isn't shared state, so lifting it up is the wrong default. Both policy dialogs own their own

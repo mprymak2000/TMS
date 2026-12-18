@@ -976,6 +976,19 @@ def test_sessions_use_the_allowance_then_go_to_overage(client, link, tutor, paye
     assert [line["amount"] for line in invoice["lines"] if line["enrollment_id"]] == [400]
 
 
+def test_a_no_show_uses_the_allowance(client, link, tutor, payer):
+    enrollment_id = _subscription_rows(client, payer, LAST_MONTH_START)
+    _set(_booking(link, tutor, payer, LAST_MONTH), status="no_show")
+    _booking(link, tutor, payer, LAST_MONTH + timedelta(days=1))
+    assert _session_amounts(_draft_cycle(client, enrollment_id)) == [0, 60]
+
+
+def test_a_no_show_on_a_finalized_invoice_cannot_be_changed(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _finalized(client)
+    assert client.post(f"/bookings/{booking['public_id']}/no-show").status_code == 409
+
+
 def test_the_session_crossing_the_allowance_splits(client, link, tutor, payer):
     enrollment_id = _subscription_rows(client, payer, LAST_MONTH_START, included=90)
     _booking(link, tutor, payer, LAST_MONTH)

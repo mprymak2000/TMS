@@ -6,7 +6,7 @@ import Availability from './Availability'
 import Links from './Links'
 import LinkPage from './LinkPage'
 import Invoices from './Invoices'
-import Prices from './Prices'
+import Rates from './Rates'
 import Settings from './Settings'
 import InvoicePage from './InvoicePage'
 import BookingPage from './BookingPage'
@@ -32,7 +32,7 @@ const navItems = [
   { to: '/links', label: 'Links' },
   { to: '/bookings', label: 'Bookings' },
   { to: '/invoices', label: 'Invoices' },
-  { to: '/prices', label: 'Prices' },
+  { to: '/rates', label: 'Rates' },
   { to: '/settings', label: 'Settings' },
 ]
 
@@ -117,7 +117,7 @@ function App() {
                 <Route path="/links/:id" element={<LinkPage />} />
                 <Route path="/invoices" element={<Invoices />} />
                 <Route path="/invoices/:id" element={<InvoicePage />} />
-                <Route path="/prices" element={<Prices />} />
+                <Route path="/rates" element={<Rates />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/bookings" element={<BookingsLayout />}>
                   <Route index element={<ScheduleTab />} />

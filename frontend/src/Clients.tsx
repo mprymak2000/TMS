@@ -9,24 +9,21 @@ import Toast from './Toast'
 import { useToast } from './useToast'
 import SidePanel from './SidePanel'
 import ClientDetail from './ClientDetail'
+import { ratePrice } from './RateSelect'
 
 const API = import.meta.env.VITE_API_URL
 const PAGE_SIZE = 50
 
 type Sort = 'name' | 'email' | 'created'
 
-const RATE_SUFFIX = { per_session: '/session', per_hour: '/hr', per_month: '/mo' } as const
-
-// What the roster shows beyond identity: their terms, and whether the stint is still open. Roles
-// (payer / attendee) live on bookings, not here — the filters answer those. The roster carries only
-// the open stint; history is a panel concern.
+// What the roster shows beyond identity: the enrollment covering now, if any. Roles (payer /
+// attendee) live on bookings, not here: the filters answer those. History is a panel concern.
 const EnrollmentCell = ({ e }: { e: ContactListRow['enrollment'] }) => {
     if (!e) return <span className="text-xs text-gray-300">—</span>
-    const open = e.ended_on === null
     return (
-        <span className={`text-xs ${open ? 'text-gray-700' : 'text-gray-400'}`}>
-            {e.rate === null ? 'No rate set' : `$${e.rate}${e.rate_unit ? RATE_SUFFIX[e.rate_unit] : ''}`}
-            {!open && ` · Ended ${e.ended_on}`}
+        <span className="text-xs text-gray-700">
+            {e.current_rate.name} · {ratePrice(e.current_rate)}
+            {e.ended_at && ` · ends ${new Date(e.ended_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`}
         </span>
     )
 }
@@ -118,7 +115,7 @@ const Clients = () => {
     // The panel holds its own row rather than looking one up in the list: a hop to a related
     // person can land on someone who isn't on the current page.
     const [selected, setSelected] = useState<ContactListRow | null>(null)
-    const [confirming, setConfirming] = useState<'delete' | 'unenroll' | null>(null)
+    const [confirming, setConfirming] = useState<'delete' | null>(null)
     const [confirmError, setConfirmError] = useState<string | null>(null)
 
     const selectById = async (id: number) => {
@@ -219,29 +216,21 @@ const Clients = () => {
         }
     }
 
-    // Both restricted server-side (bookings, lessons, dependents), so a 409 is the expected answer
-    // rather than an edge case — surface its message instead of a generic failure.
+    // Restricted server-side (bookings, enrollments, invoices, dependents), so a 409 is the expected
+    // answer rather than an edge case: surface its message instead of a generic failure.
     const handleConfirm = async () => {
         if (!selected || !confirming) return
         setSaving(true)
         try {
-            const url = confirming === 'delete'
-                ? `${API}/contacts/${selected.id}`
-                : `${API}/contacts/${selected.id}/enrollment`
-            const res = await fetch(url, { method: 'DELETE' })
+            const res = await fetch(`${API}/contacts/${selected.id}`, { method: 'DELETE' })
             if (!res.ok) {
                 setConfirmError(extractError(await res.json(), 'Failed to delete'))
                 return
             }
             setConfirming(null)
-            if (confirming === 'delete') {
-                setSelected(null)
-                showToast('Client deleted')
-                loadContacts()
-            } else {
-                patchRow({ ...selected, enrollment: null })
-                showToast('Enrollment removed')
-            }
+            setSelected(null)
+            showToast('Client deleted')
+            loadContacts()
         } catch {
             setConfirmError('An unknown error occurred while deleting.')
         } finally {
@@ -366,10 +355,9 @@ const Clients = () => {
                     <ClientDetail
                         key={selected.id}
                         client={selected}
-                        onSaved={updated => { patchRow(updated); showToast('Client updated') }}
+                        onSaved={(updated, message) => { patchRow(updated); showToast(message) }}
                         onSelect={selectById}
                         onDelete={() => { setConfirmError(null); setConfirming('delete') }}
-                        onRemoveEnrollment={() => { setConfirmError(null); setConfirming('unenroll') }}
                     />
                 )}
             </SidePanel>
@@ -416,19 +404,13 @@ const Clients = () => {
             <AppModal
                 opened={confirming !== null}
                 onClose={() => setConfirming(null)}
-                title={!selected ? '' : confirming === 'delete'
-                    ? `Delete ${selected.first_name} ${selected.last_name}?`
-                    : `Remove ${selected.first_name}'s enrollment?`}
-                caption={confirming === 'delete'
-                    ? 'This can\'t be undone. A client with bookings, lessons or dependents can\'t be deleted — repoint those first, or leave the row in place.'
-                    : 'This throws away their rate, start date and grade. If they just stopped coming, mark the enrollment inactive instead.'}
+                title={!selected ? '' : `Delete ${selected.first_name} ${selected.last_name}?`}
+                caption="This can't be undone. A client with bookings, enrollments, invoices or dependents can't be deleted: repoint those first, or leave the row in place."
             >
                 {confirmError && <p className="text-sm text-red-500 mb-3">{confirmError}</p>}
                 <ModalFooter>
                     <Button variant="subtle" color="gray" onClick={() => setConfirming(null)}>Keep</Button>
-                    <Button color="red" loading={saving} onClick={handleConfirm}>
-                        {confirming === 'delete' ? 'Delete' : 'Remove'}
-                    </Button>
+                    <Button color="red" loading={saving} onClick={handleConfirm}>Delete</Button>
                 </ModalFooter>
             </AppModal>
 

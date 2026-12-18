@@ -192,7 +192,6 @@ def _reassign(client, booking, booking_link_id):
         "reschedule_mode": "auto",
         "booking_link_id": booking_link_id,
         "booking_type_id": booking.get("booking_type_id"),
-        "is_no_show": booking["is_no_show"],
     })
 
 

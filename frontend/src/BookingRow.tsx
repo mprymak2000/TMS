@@ -40,7 +40,7 @@ const ContactLine = ({ label, contact }: { label: string; contact: Contact }) =>
 // whose original slot is still upcoming reads as "moved/removed" (full color), not "already
 // handled" (dulled), same rule a plain confirmed booking already followed.
 export const statusConfig = (b: Booking, isPast: boolean) => {
-    if (b.is_no_show) return { dot: 'bg-orange-400', text: 'text-orange-600', name: 'text-gray-800', label: 'No-show', chip: 'bg-orange-50 text-orange-500' }
+    if (b.status === 'no_show') return { dot: 'bg-orange-400', text: 'text-orange-600', name: 'text-gray-800', label: 'No-show', chip: 'bg-orange-50 text-orange-500' }
     if (b.status === 'cancelled' || b.status === 'rescheduled') {
         const label = b.status === 'cancelled' ? 'Cancelled' : 'Rescheduled'
         if (isPast) return { dot: 'bg-red-500/40', text: 'text-red-500/70', name: 'text-gray-400', label, chip: 'bg-red-50 text-red-500/70' }
@@ -220,7 +220,7 @@ const BookingRow = ({ booking, tutor, bookingLink, bookingType, bookingTypes, re
     if (compact) return <div>{inner}</div>
 
     const cardAccent =
-        booking.is_no_show       ? 'border-l-orange-400' :
+        booking.status === 'no_show'     ? 'border-l-orange-400' :
         booking.status === 'cancelled'   ? 'border-l-red-400'    :
         booking.status === 'rescheduled' ? 'border-l-amber-400'  :
         'border-l-indigo-400'

@@ -593,8 +593,8 @@ class Booking(Base):
     start = Column(DateTime(timezone=True), nullable=False)
     end = Column(DateTime(timezone=True), nullable=False)
     google_event_id = Column(String, nullable=False) #derived after google creates the event, not passed in
+    # confirmed | no_show (didn't turn up; billed like confirmed) | cancelled | rescheduled (moved away)
     status = Column(String, nullable=False, default="confirmed")
-    is_no_show = Column(Boolean, nullable=False, default=False)
     # Ultimate price override (including rate_id below). Null bills normally (no price override); 0 is a deliberate freebie. No default.
     charge = Column(Numeric(10, 2), nullable=True)
     # The link's rate, frozen at creation (off the series for an occurrence).

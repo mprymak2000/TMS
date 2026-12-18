@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
-import { Button, Checkbox, Loader, Select, TextInput } from '@mantine/core'
-import { IconChevronLeft, IconChevronRight, IconPlus } from '@tabler/icons-react'
+import { Button, Select, SegmentedControl } from '@mantine/core'
+import { IconAlertTriangle, IconChevronLeft, IconChevronRight, IconPlus } from '@tabler/icons-react'
 import AppModal, { ModalFooter } from './AppModal'
 import ContactPicker from './ContactPicker'
-import type { Booking, Invoice, InvoiceItem, InvoicePagedResponse } from './types'
+import type { Invoice, InvoicePagedResponse, Missed } from './types'
 import { extractError } from './utils'
+import { formatBillingDate, formatBillingPeriod, useBusinessTimezone } from './useBusinessTimezone'
 import Toast from './Toast'
 import { useToast } from './useToast'
 
@@ -27,31 +28,36 @@ const Pill = ({ label, className }: { label: string; className: string }) => (
     <span className={`px-2 py-0.5 rounded text-xs font-medium ${className}`}>{label}</span>
 )
 
-const money = (n: number) => `$${n.toFixed(2)}`
+export const money = (n: number) => `$${n.toFixed(2)}`
 
-// Ad-hoc invoices have no period, so show what they are rather than an empty cell.
-const periodLabel = (inv: Invoice) =>
-    inv.period_start ? `${inv.period_start} → ${inv.period_end}` : 'Ad-hoc'
+// Ad hoc invoices have no period, so say what they are rather than leave the cell empty
+const periodLabel = (inv: Invoice, tz: string) => {
+    if (!inv.period_start || !inv.period_end) return 'Ad hoc'
+    const kind = inv.subscription_enrollment_id ? 'Subscription' : 'Month'
+    return `${kind} · ${formatBillingPeriod(inv.period_start, inv.period_end, tz)}`
+}
 
-// First of last month through first of this month, which is what the monthly job uses.
-const lastMonth = () => {
+// Mid-month of each of the last 12 months: the API works the month out in business time, and
+// mid-month can't fall into a neighbouring month whatever the zone
+const recentMonths = () => {
     const now = new Date()
-    const end = new Date(now.getFullYear(), now.getMonth(), 1)
-    const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-    const iso = (d: Date) => d.toISOString().slice(0, 10)
-    return { start: iso(start), end: iso(end) }
+    return Array.from({ length: 12 }, (_, i) => {
+        const mid = new Date(Date.UTC(now.getFullYear(), now.getMonth() - 1 - i, 15, 12))
+        return { value: mid.toISOString(), label: mid.toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }) }
+    })
 }
 
 const Invoices = () => {
     const navigate = useNavigate()
+    const tz = useBusinessTimezone()
     const [invoices, setInvoices] = useState<Invoice[]>([])
     const [total, setTotal] = useState(0)
     const [loading, setLoading] = useState(true)
     const [loadError, setLoadError] = useState<string | null>(null)
+    const [missed, setMissed] = useState<Missed | null>(null)
     const { toast, showToast } = useToast()
 
-    // Same as the client roster: the query string is what's being viewed, so a filtered list can be
-    // linked and reached with the back button.
+    // The query string is what's being viewed, so a filtered list can be linked and reached with back
     const [params, setParams] = useSearchParams()
     const status = params.get('status') ?? ''
     const page = Number(params.get('page') ?? 1)
@@ -69,6 +75,7 @@ const Invoices = () => {
 
     const [generating, setGenerating] = useState(false)
     const [creating, setCreating] = useState(false)
+    const [showingMissed, setShowingMissed] = useState(false)
 
     const loadInvoices = async () => {
         setLoading(true)
@@ -88,10 +95,23 @@ const Invoices = () => {
         }
     }
 
+    const loadMissed = async () => {
+        try {
+            const res = await fetch(`${API}/invoices/missed`)
+            if (res.ok) setMissed(await res.json())
+        } catch {
+            // The badge is a hint; the list still works without it
+        }
+    }
+
+    const reload = () => { loadInvoices(); loadMissed() }
+
     useEffect(() => {
         loadInvoices()
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [status, page])
+
+    useEffect(() => { loadMissed() }, [])
 
     const pages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
@@ -105,8 +125,14 @@ const Invoices = () => {
                     </p>
                 </div>
                 <div className="flex gap-2">
+                    {missed && missed.count > 0 && (
+                        <Button variant="light" color="orange" size="sm" leftSection={<IconAlertTriangle size={16} />}
+                            onClick={() => setShowingMissed(true)}>
+                            {missed.count} missed
+                        </Button>
+                    )}
                     <Button variant="default" size="sm" onClick={() => setGenerating(true)}>
-                        Generate for a month
+                        Draft a month
                     </Button>
                     <Button size="sm" leftSection={<IconPlus size={16} />} onClick={() => setCreating(true)}>
                         New invoice
@@ -146,7 +172,7 @@ const Invoices = () => {
                             <tr><td colSpan={6} className="px-5 py-8 text-center text-gray-300">Loading…</td></tr>
                         ) : invoices.length === 0 ? (
                             <tr><td colSpan={6} className="px-5 py-8 text-center text-gray-400">
-                                No invoices yet. Generate for a month, or bill one client.
+                                No invoices yet. Draft a month, or bill one client.
                             </td></tr>
                         ) : invoices.map(inv => (
                             <tr
@@ -158,10 +184,15 @@ const Invoices = () => {
                                     {inv.number ?? <span className="text-gray-300">—</span>}
                                 </td>
                                 <td className="px-5 py-3 text-gray-800">{inv.payer_name}</td>
-                                <td className="px-5 py-3 text-gray-500 text-xs">{periodLabel(inv)}</td>
-                                <td className="px-5 py-3"><Pill label={inv.status} className={STATUS_STYLE[inv.status]} /></td>
+                                <td className="px-5 py-3 text-gray-500 text-xs">{periodLabel(inv, tz)}</td>
                                 <td className="px-5 py-3">
-                                    {/* A draft has nothing to be paid, so don't imply it's owed. */}
+                                    <Pill label={inv.status} className={STATUS_STYLE[inv.status]} />
+                                    {inv.unpriced_count > 0 && inv.status === 'draft' && (
+                                        <span className="ml-2 text-xs text-amber-600">{inv.unpriced_count} need a price</span>
+                                    )}
+                                </td>
+                                <td className="px-5 py-3">
+                                    {/* A draft has nothing to be paid, so don't imply it's owed */}
                                     {inv.status === 'draft'
                                         ? <span className="text-xs text-gray-300">—</span>
                                         : <Pill label={inv.payment_status} className={PAYMENT_STYLE[inv.payment_status]} />}
@@ -192,13 +223,22 @@ const Invoices = () => {
             {generating && (
                 <GenerateModal
                     onClose={() => setGenerating(false)}
-                    onDone={msg => { setGenerating(false); showToast(msg); loadInvoices() }}
+                    onDone={msg => { setGenerating(false); showToast(msg); reload() }}
                 />
             )}
             {creating && (
                 <CreateModal
                     onClose={() => setCreating(false)}
-                    onCreated={inv => { setCreating(false); navigate(`/invoices/${inv.id}`) }}
+                    onCreated={inv => { setCreating(false); navigate(`/invoices/${inv.id}?pick=1`) }}
+                />
+            )}
+            {showingMissed && missed && (
+                <MissedModal
+                    missed={missed}
+                    tz={tz}
+                    onClose={() => setShowingMissed(false)}
+                    onOpenInvoice={id => navigate(`/invoices/${id}`)}
+                    onChanged={msg => { showToast(msg); reload() }}
                 />
             )}
             <Toast toast={toast} />
@@ -206,13 +246,12 @@ const Invoices = () => {
     )
 }
 
-// Generation is create-only: a payer who already has an invoice covering the period is skipped. So
-// report how many came back against how many were asked for, or a run that skipped everyone looks
-// like a failure.
+// Same as the monthly job, by hand. Payers who already have a live invoice that month are skipped;
+// a voided month is drafted again. So report how many came back, or a run that skipped everyone
+// looks like a failure.
 const GenerateModal = ({ onClose, onDone }: { onClose: () => void; onDone: (msg: string) => void }) => {
-    const { start, end } = lastMonth()
-    const [periodStart, setPeriodStart] = useState(start)
-    const [periodEnd, setPeriodEnd] = useState(end)
+    const months = recentMonths()
+    const [cycle, setCycle] = useState(months[0].value)
     const [error, setError] = useState<string | null>(null)
     const [saving, setSaving] = useState(false)
 
@@ -220,104 +259,52 @@ const GenerateModal = ({ onClose, onDone }: { onClose: () => void; onDone: (msg:
         setSaving(true)
         setError(null)
         try {
-            const res = await fetch(`${API}/invoices/generate`, {
+            const res = await fetch(`${API}/invoices/calendar`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ period_start: periodStart, period_end: periodEnd }),
+                body: JSON.stringify({ cycle }),
             })
-            if (!res.ok) throw new Error(extractError(await res.json(), 'Failed to generate'))
+            if (!res.ok) throw new Error(extractError(await res.json(), 'Failed to draft'))
             const made: Invoice[] = await res.json()
             onDone(made.length === 0
-                ? 'Nothing to invoice — everyone with activity already has one for that period.'
+                ? 'Nothing to draft: everyone with activity already has an invoice for that month.'
                 : `Drafted ${made.length} invoice${made.length === 1 ? '' : 's'}.`)
         } catch (e) {
-            setError(e instanceof Error ? e.message : 'Failed to generate')
+            setError(e instanceof Error ? e.message : 'Failed to draft')
         } finally {
             setSaving(false)
         }
     }
 
     return (
-        <AppModal opened onClose={onClose} title="Generate invoices"
-            caption="One draft per payer with activity in the period. Nothing is sent.">
-            <div className="grid grid-cols-2 gap-3">
-                <TextInput label="From" type="date" value={periodStart} onChange={e => setPeriodStart(e.target.value)} />
-                <TextInput label="To" type="date" value={periodEnd} onChange={e => setPeriodEnd(e.target.value)}
-                    description="Exclusive" />
-            </div>
+        <AppModal opened onClose={onClose} title="Draft a month"
+            caption="One draft per payer: their sessions and invoice items from that month. Subscriptions bill on their own. Nothing is sent.">
+            <Select label="Month" data={months} value={cycle} onChange={v => v && setCycle(v)} allowDeselect={false} />
             {error && <p className="text-sm text-red-500 mt-3">{error}</p>}
             <ModalFooter>
                 <Button variant="default" onClick={onClose}>Cancel</Button>
-                <Button onClick={submit} loading={saving}>Generate</Button>
+                <Button onClick={submit} loading={saving}>Draft</Button>
             </ModalFooter>
         </AppModal>
     )
 }
 
-// Ad-hoc: one payer, no period. Sweeps their delivered-but-unbilled sessions and pending charges.
-// Billing ahead of a session is a separate, deliberate act — pick the booking from its own row.
-// Picking a client shows what's outstanding for them rather than billing blind. Delivered sessions
-// are ticked by default (that's what a plain sweep would take); future ones are listed unticked, so
-// collecting ahead of a session is one click rather than a 409 telling you there's nothing to bill.
+// Ad hoc: an empty draft for one payer; what goes on it is picked on the invoice page. Creating the
+// draft first is what makes past sessions that were still virtual into rows the picker can list.
 const CreateModal = ({ onClose, onCreated }: { onClose: () => void; onCreated: (inv: Invoice) => void }) => {
     const [payerId, setPayerId] = useState<number | null>(null)
-    const [sessions, setSessions] = useState<Booking[] | null>(null)
-    const [items, setItems] = useState<InvoiceItem[] | null>(null)
-    const [refs, setRefs] = useState<string[]>([])
-    const [itemIds, setItemIds] = useState<number[]>([])
     const [error, setError] = useState<string | null>(null)
     const [saving, setSaving] = useState(false)
 
-    useEffect(() => {
-        if (!payerId) { setSessions(null); setItems(null); setRefs([]); setItemIds([]); return }
-        let cancelled = false
-        ;(async () => {
-            try {
-                const query = new URLSearchParams({
-                    billable: 'true',
-                    payer_ids: String(payerId),
-                    page_size: '200',
-                    time_max: new Date(Date.now() + 365 * 864e5).toISOString(),
-                })
-                const [bookingsRes, itemsRes] = await Promise.all([
-                    fetch(`${API}/bookings/?${query}`),
-                    fetch(`${API}/invoice-items/?payer_id=${payerId}&billable=true`),
-                ])
-                if (!bookingsRes.ok) throw new Error(extractError(await bookingsRes.json(), 'Failed to load sessions'))
-                if (!itemsRes.ok) throw new Error(extractError(await itemsRes.json(), 'Failed to load charges'))
-                const loadedSessions: Booking[] = (await bookingsRes.json()).items
-                const loadedItems: InvoiceItem[] = await itemsRes.json()
-                if (cancelled) return
-                setSessions(loadedSessions)
-                setItems(loadedItems)
-                const now = new Date()
-                setRefs(loadedSessions.filter(b => new Date(b.start) <= now).map(b => b.id))
-                setItemIds(loadedItems.map(i => i.id))
-                setError(null)
-            } catch (e) {
-                if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load')
-            }
-        })()
-        return () => { cancelled = true }
-    }, [payerId])
-
-    const toggle = <T,>(list: T[], set: (v: T[]) => void, key: T) =>
-        set(list.includes(key) ? list.filter(x => x !== key) : [...list, key])
-
-    const selectedTotal =
-        (sessions ?? []).filter(b => refs.includes(b.id)).reduce((sum, b) => sum + (b.billable_amount ?? 0), 0)
-        + (items ?? []).filter(i => itemIds.includes(i.id)).reduce((sum, i) => sum + i.amount, 0)
-
     const submit = async () => {
-        if (!payerId) { setError('Pick who this is for.'); return }
-        if (refs.length === 0 && itemIds.length === 0) { setError('Tick at least one thing to bill.'); return }
+        if (!payerId) { setError('Pick who pays.'); return }
         setSaving(true)
         setError(null)
         try {
             const res = await fetch(`${API}/invoices/`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ payer_id: payerId, booking_ids: refs, item_ids: itemIds }),
+                body: JSON.stringify({ payer_id: payerId }),
             })
             if (!res.ok) throw new Error(extractError(await res.json(), 'Failed to create'))
             onCreated(await res.json())
@@ -328,70 +315,168 @@ const CreateModal = ({ onClose, onCreated }: { onClose: () => void; onCreated: (
         }
     }
 
-    const loading = payerId !== null && (sessions === null || items === null)
-    const nothing = !loading && payerId !== null && (sessions?.length ?? 0) === 0 && (items?.length ?? 0) === 0
-
     return (
-        <AppModal opened onClose={onClose} title="New invoice" size="lg"
-            caption="Everything unbilled for one client. Delivered sessions are ticked; tick a future one to collect ahead.">
-            <ContactPicker value={payerId} onChange={setPayerId} label="Client" placeholder="Who is this for?" />
-
-            {loading && <div className="py-6 flex justify-center"><Loader size="sm" /></div>}
-            {nothing && <p className="text-sm text-gray-400 py-4">Nothing unbilled for this client.</p>}
-
-            {!loading && (sessions?.length ?? 0) > 0 && (
-                <div className="mt-4">
-                    <p className="text-xs font-medium text-gray-400 uppercase tracking-wide mb-2">Sessions</p>
-                    <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                        {sessions!.map(b => {
-                            const future = new Date(b.start) > new Date()
-                            return (
-                                <label key={b.id} className="flex items-center gap-2.5 text-sm cursor-pointer">
-                                    <Checkbox size="xs" checked={refs.includes(b.id)}
-                                        onChange={() => toggle(refs, setRefs, b.id)} />
-                                    <span className="text-gray-700 flex-1">
-                                        {b.attendee.first_name} {b.attendee.last_name}
-                                        <span className="text-gray-400 text-xs ml-1.5">
-                                            {new Date(b.start).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
-                                        </span>
-                                        {future && <span className="ml-1.5 text-xs text-amber-600">not yet delivered</span>}
-                                    </span>
-                                    <span className="text-gray-500 text-xs">
-                                        {b.billable_amount === null ? 'unpriced' : money(b.billable_amount)}
-                                    </span>
-                                </label>
-                            )
-                        })}
-                    </div>
-                </div>
-            )}
-
-            {!loading && (items?.length ?? 0) > 0 && (
-                <div className="mt-4">
-                    <p className="text-xs font-medium text-gray-400 uppercase tracking-wide mb-2">Other charges</p>
-                    <div className="space-y-1.5">
-                        {items!.map(i => (
-                            <label key={i.id} className="flex items-center gap-2.5 text-sm cursor-pointer">
-                                <Checkbox size="xs" checked={itemIds.includes(i.id)}
-                                    onChange={() => toggle(itemIds, setItemIds, i.id)} />
-                                <span className="text-gray-700 flex-1">{i.description}</span>
-                                <span className="text-gray-500 text-xs">{money(i.amount)}</span>
-                            </label>
-                        ))}
-                    </div>
-                </div>
-            )}
-
-            {!loading && !nothing && payerId !== null && (
-                <p className="text-sm text-gray-500 mt-4">
-                    Total: <span className="font-medium text-gray-800">{money(selectedTotal)}</span>
-                </p>
-            )}
-
+        <AppModal opened onClose={onClose} title="New invoice"
+            caption="An invoice for one payer, outside the monthly run. You pick what goes on it next.">
+            <ContactPicker value={payerId} onChange={setPayerId} label="Payer" placeholder="Who pays?" />
             {error && <p className="text-sm text-red-500 mt-3">{error}</p>}
             <ModalFooter>
                 <Button variant="default" onClick={onClose}>Cancel</Button>
-                <Button onClick={submit} loading={saving} disabled={loading || nothing}>Create</Button>
+                <Button onClick={submit} loading={saving} disabled={!payerId}>Create and pick</Button>
+            </ModalFooter>
+        </AppModal>
+    )
+}
+
+// What should have been billed and wasn't. Calendar: the payer's month already has an invoice, so
+// bill it ad hoc (or add it to that month's draft from the invoice page). Subscriptions: a started
+// cycle with no invoice is drafted here; a late session goes on the client's next subscription draft.
+const MissedModal = ({ missed, tz, onClose, onOpenInvoice, onChanged }: {
+    missed: Missed
+    tz: string
+    onClose: () => void
+    onOpenInvoice: (id: string) => void
+    onChanged: (msg: string) => void
+}) => {
+    const calendarCount = missed.calendar_sessions.length + missed.calendar_items.length
+    const subscriptionCount = missed.subscription_sessions.length + missed.subscription_items.length + missed.cycles.length
+    const [tab, setTab] = useState(calendarCount > 0 ? 'calendar' : 'subscriptions')
+    const [busy, setBusy] = useState<string | null>(null)
+    const [error, setError] = useState<string | null>(null)
+
+    const post = async (key: string, url: string, body: object, fallback: string) => {
+        setBusy(key)
+        setError(null)
+        try {
+            const res = await fetch(`${API}${url}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            })
+            if (!res.ok) throw new Error(extractError(await res.json(), fallback))
+            return await res.json()
+        } catch (e) {
+            setError(e instanceof Error ? e.message : fallback)
+            return null
+        } finally {
+            setBusy(null)
+        }
+    }
+
+    const billAdHoc = async (payerId: number) => {
+        const invoice: Invoice | null = await post(`payer-${payerId}`, '/invoices/', { payer_id: payerId }, 'Failed to create')
+        if (invoice) onOpenInvoice(`${invoice.id}?pick=1`)
+    }
+
+    const draftCycle = async (enrollmentId: number, cycleStart: string) => {
+        const invoice: Invoice | null = await post(
+            `cycle-${enrollmentId}-${cycleStart}`, '/invoices/subscription',
+            { enrollment_id: enrollmentId, cycle: cycleStart }, 'Failed to draft',
+        )
+        if (invoice) onChanged('Drafted the subscription invoice.')
+    }
+
+    // Calendar sessions grouped by payer, so each payer gets one "Bill ad hoc"
+    const byPayer = new Map<number, { name: string; sessions: typeof missed.calendar_sessions }>()
+    for (const s of missed.calendar_sessions) {
+        const entry = byPayer.get(s.payer.id) ?? { name: `${s.payer.first_name} ${s.payer.last_name}`, sessions: [] }
+        entry.sessions.push(s)
+        byPayer.set(s.payer.id, entry)
+    }
+    const itemPayers = [...new Set(missed.calendar_items.map(i => i.payer_id))]
+
+    return (
+        <AppModal opened onClose={onClose} title="Missed" size="lg"
+            caption="Past sessions and invoice items that should have been billed and weren't.">
+            <SegmentedControl
+                fullWidth size="xs" value={tab} onChange={setTab}
+                data={[
+                    { value: 'calendar', label: `Calendar (${calendarCount})` },
+                    { value: 'subscriptions', label: `Subscriptions (${subscriptionCount})` },
+                ]}
+            />
+
+            <div className="mt-4 space-y-4 max-h-96 overflow-y-auto">
+                {tab === 'calendar' && (
+                    <>
+                        {calendarCount === 0 && <p className="text-sm text-gray-400">Nothing missed.</p>}
+                        {[...byPayer.entries()].map(([payerId, { name, sessions }]) => (
+                            <div key={payerId} className="border border-gray-100 rounded-lg p-3">
+                                <div className="flex items-center justify-between mb-2">
+                                    <p className="text-sm font-medium text-gray-800">{name}</p>
+                                    <Button size="compact-xs" variant="light" loading={busy === `payer-${payerId}`}
+                                        onClick={() => billAdHoc(payerId)}>Bill ad hoc</Button>
+                                </div>
+                                {sessions.map(s => (
+                                    <p key={s.id} className="text-xs text-gray-500">
+                                        {s.attendee.first_name} {s.attendee.last_name} · {formatBillingDate(s.start, tz)}
+                                        {s.status === 'cancelled' && ' · late cancel'}
+                                    </p>
+                                ))}
+                            </div>
+                        ))}
+                        {missed.calendar_items.length > 0 && (
+                            <div className="border border-gray-100 rounded-lg p-3">
+                                <p className="text-sm font-medium text-gray-800 mb-2">Invoice items</p>
+                                {missed.calendar_items.map(i => (
+                                    <p key={i.id} className="text-xs text-gray-500">
+                                        {i.description} · {money(i.amount)} · {formatBillingDate(i.issued_at, tz)}
+                                    </p>
+                                ))}
+                                <div className="flex gap-2 mt-2">
+                                    {itemPayers.filter(id => !byPayer.has(id)).map(id => (
+                                        <Button key={id} size="compact-xs" variant="light" loading={busy === `payer-${id}`}
+                                            onClick={() => billAdHoc(id)}>Bill ad hoc</Button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+                    </>
+                )}
+
+                {tab === 'subscriptions' && (
+                    <>
+                        {subscriptionCount === 0 && <p className="text-sm text-gray-400">Nothing missed.</p>}
+                        {missed.cycles.length > 0 && (
+                            <div className="border border-gray-100 rounded-lg p-3">
+                                <p className="text-sm font-medium text-gray-800 mb-2">Cycles with no invoice</p>
+                                {missed.cycles.map(c => (
+                                    <div key={`${c.enrollment_id}-${c.cycle_start}`} className="flex items-center justify-between py-1">
+                                        <p className="text-xs text-gray-500">
+                                            Enrollment #{c.enrollment_id} · cycle from {formatBillingDate(c.cycle_start, tz)}
+                                        </p>
+                                        <Button size="compact-xs" variant="light"
+                                            loading={busy === `cycle-${c.enrollment_id}-${c.cycle_start}`}
+                                            onClick={() => draftCycle(c.enrollment_id, c.cycle_start)}>Draft</Button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                        {(missed.subscription_sessions.length > 0 || missed.subscription_items.length > 0) && (
+                            <div className="border border-gray-100 rounded-lg p-3">
+                                <p className="text-sm font-medium text-gray-800">Recorded after their cycle was billed</p>
+                                <p className="text-xs text-gray-400 mb-2">
+                                    They go on the client's next subscription invoice as late lines, priced by hand.
+                                </p>
+                                {missed.subscription_sessions.map(s => (
+                                    <p key={s.id} className="text-xs text-gray-500">
+                                        {s.attendee.first_name} {s.attendee.last_name} · {formatBillingDate(s.start, tz)}
+                                    </p>
+                                ))}
+                                {missed.subscription_items.map(i => (
+                                    <p key={i.id} className="text-xs text-gray-500">
+                                        {i.description} · {money(i.amount)} · {formatBillingDate(i.issued_at, tz)}
+                                    </p>
+                                ))}
+                            </div>
+                        )}
+                    </>
+                )}
+            </div>
+
+            {error && <p className="text-sm text-red-500 mt-3">{error}</p>}
+            <ModalFooter>
+                <Button variant="default" onClick={onClose}>Close</Button>
             </ModalFooter>
         </AppModal>
     )

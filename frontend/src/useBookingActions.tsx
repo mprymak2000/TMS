@@ -208,11 +208,7 @@ export const useBookingActions = ({
 
     const handleNoShow = async () => {
         try {
-            const res = await fetch(`${import.meta.env.VITE_API_URL}/bookings/${booking.id}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ...bookingPayload(booking), is_no_show: true }),
-            })
+            const res = await fetch(`${import.meta.env.VITE_API_URL}/bookings/${booking.id}/no-show`, { method: 'POST' })
             if (!res.ok) {
                 onError(extractError(await res.json(), 'Failed to mark as no-show.'))
                 return
@@ -221,6 +217,20 @@ export const useBookingActions = ({
         } catch (error) {
             console.error(error)
             onError('Failed to mark as no-show.')
+        }
+    }
+
+    const handleUndoNoShow = async () => {
+        try {
+            const res = await fetch(`${import.meta.env.VITE_API_URL}/bookings/${booking.id}/no-show`, { method: 'DELETE' })
+            if (!res.ok) {
+                onError(extractError(await res.json(), 'Failed to undo the no-show.'))
+                return
+            }
+            onRefresh('No-show undone')
+        } catch (error) {
+            console.error(error)
+            onError('Failed to undo the no-show.')
         }
     }
 
@@ -285,14 +295,21 @@ export const useBookingActions = ({
             <Menu.Item leftSection={<IconShieldCog size={14} />} disabled={booking.status !== 'confirmed'} onClick={() => setEditingPolicy(true)}>
                 Change policy
             </Menu.Item>
-            {/* Allowed even once this session is on a draft invoice — that line's amount was frozen
-                when it was generated, so this only affects what a later invoice would bill. */}
+            {/* On a draft invoice the draft flags the change (Refresh applies it); on a finalized one
+                the API refuses until it's voided */}
             <Menu.Item leftSection={<IconCurrencyDollar size={14} />} onClick={() => { setCharge(booking.charge ?? ''); setEditingCharge(true) }}>
                 {booking.charge === null ? 'Set a charge' : 'Change the charge'}
             </Menu.Item>
-            <Menu.Item leftSection={<IconUserOff size={14} />} color="orange" disabled={booking.status !== 'confirmed'} onClick={handleNoShow}>
-                Mark as no-show
-            </Menu.Item>
+            {booking.status === 'no_show' ? (
+                <Menu.Item leftSection={<IconUserOff size={14} />} onClick={handleUndoNoShow}>
+                    Undo no-show
+                </Menu.Item>
+            ) : (
+                <Menu.Item leftSection={<IconUserOff size={14} />} color="orange"
+                    disabled={booking.status !== 'confirmed' || !isPast} onClick={handleNoShow}>
+                    Mark as no-show
+                </Menu.Item>
+            )}
             <Menu.Divider />
             <Menu.Item
                 leftSection={<IconBan size={14} />}

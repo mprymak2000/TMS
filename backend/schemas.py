@@ -726,8 +726,7 @@ class BookingResponse(BaseModel):
     guest_reminder_phone: str | None = None
     start: datetime
     end: datetime
-    status: str
-    is_no_show: bool
+    status: str  # confirmed | no_show | cancelled | rescheduled
     charge: float | None = None
     rescheduled_to: str | None = Field(default=None, validation_alias="rescheduled_to_public_id")
     rescheduled_from: str | None = Field(default=None, validation_alias="rescheduled_from_public_id")
@@ -855,7 +854,6 @@ class BookingUpdate(_Input):
     reschedule_notice_minutes: int | None = None
     # Contact details are not here: they live on the Contact row and are edited through /contacts.
     # Editing them per booking would fork one person into a different record on every session.
-    is_no_show: bool = False
     # Null bills this session normally; 0 is a deliberate freebie.
     charge: float | None = Field(default=None, ge=0)
 

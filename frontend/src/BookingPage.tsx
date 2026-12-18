@@ -250,9 +250,9 @@ const BookingPage = () => {
     const buildSubmitPayload = () => ({
         tutor_id: selectedSlot!.tutor_id,
         booking_link_id: bookingLink!.id,
+        // The slot's own instants (UTC from /available-slots); the time zone picker is display only
         start: selectedSlot!.start,
         end: selectedSlot!.end,
-        timezone: timezone,
         recur_until: recurUntil || null,
         recur_count: recurCount,
         sms_opt_in: contact.smsOptIn,
@@ -277,7 +277,6 @@ const BookingPage = () => {
         tutor_id: selectedSlot!.tutor_id,
         start: selectedSlot!.start,
         end: selectedSlot!.end,
-        timezone: timezone,
     })
 
     const prevPeriod = () => {

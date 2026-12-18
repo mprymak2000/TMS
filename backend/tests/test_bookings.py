@@ -552,19 +552,29 @@ def test_update_contact_details_on_the_contact(client):
     assert refetched["payer"]["phone"] == "555-9999"
 
 
-def test_mark_no_show(client):
+def test_mark_and_undo_a_no_show(client, link, tutor, payer):
+    ref = _past_session(link, tutor, payer, rate_id=link["rate_id"])
+    response = client.post(f"/bookings/{ref}/no-show")
+    assert response.status_code == 200
+    assert response.json()["status"] == "no_show"
+    assert client.post(f"/bookings/{ref}/no-show").status_code == 400  # already one
+    assert client.delete(f"/bookings/{ref}/no-show").json()["status"] == "confirmed"
+
+
+def test_a_future_session_cannot_be_a_no_show(client):
     tutor, booking_link = setup_standalone(client)
     payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
         created = client.post("/bookings/", json=payload).json()
-    response = client.put(f"/bookings/{created['id']}", json={
-        "cancel_mode": "auto",
-        "reschedule_mode": "auto",
-        "booking_link_id": booking_link["id"],
-        "is_no_show": True,
-    })
-    assert response.status_code == 200
-    assert response.json()["is_no_show"] is True
+    assert client.post(f"/bookings/{created['id']}/no-show").status_code == 400
+
+
+def test_a_no_show_stays_on_the_timeline_and_bills(client, link, tutor, payer):
+    ref = _past_session(link, tutor, payer, rate_id=link["rate_id"])
+    client.post(f"/bookings/{ref}/no-show")
+    timeline = client.get(f"/bookings/?attendee_ids={payer['id']}").json()["items"]
+    assert [b["status"] for b in timeline] == ["no_show"]
+    assert [(b["id"], b["billable_amount"]) for b in _billable(client, payer)] == [(ref, 80)]
 
 
 # ── RESCHEDULE ────────────────────────────────────────────────────────────────

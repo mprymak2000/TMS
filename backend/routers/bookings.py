@@ -777,7 +777,7 @@ def update_booking_series(id: str, booking_in: BookingSeriesUpdate, db: Session 
 
 @router.put("/{ref}", response_model=BookingResponse)
 def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
-    """Plain-column update: no-show flag, charge, kind label, governing link, policy.
+    """Plain-column update: charge, kind label, governing link, policy. No-show has its own route.
     On a draft invoice the draft flags the change; on a finalized one it's refused (void first)."""
     db_booking = resolve_ref(ref, db, settings)
     _require_not_finalized(db, db_booking)
@@ -799,6 +799,35 @@ def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(ge
         db.commit()
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to update booking") from e
+    db.refresh(db_booking)
+    return db_booking
+
+
+@router.post("/{ref}/no-show", response_model=BookingResponse)
+def mark_no_show(ref: str, db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """The client didn't turn up. Billed like confirmed (full price, or allowance on a subscription).
+    To forgive it, undo this and cancel instead. Only a session that has started."""
+    db_booking = resolve_ref(ref, db, settings)
+    _require_not_finalized(db, db_booking)
+    if db_booking.status != "confirmed":
+        raise HTTPException(status_code=400, detail="Only a confirmed session can be marked a no-show")
+    if db_booking.start > datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="This session hasn't happened yet")
+    db_booking.status = "no_show"
+    db.commit()
+    db.refresh(db_booking)
+    return db_booking
+
+
+@router.delete("/{ref}/no-show", response_model=BookingResponse)
+def undo_no_show(ref: str, db: Session = Depends(get_db), settings=Depends(get_settings)):
+    """Back to confirmed."""
+    db_booking = resolve_ref(ref, db, settings)
+    _require_not_finalized(db, db_booking)
+    if db_booking.status != "no_show":
+        raise HTTPException(status_code=400, detail="This session isn't marked a no-show")
+    db_booking.status = "confirmed"
+    db.commit()
     db.refresh(db_booking)
     return db_booking
 

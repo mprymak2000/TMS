@@ -571,7 +571,6 @@ def _virtual_occurrences(
                     start=start_utc,
                     end=end_utc,
                     status="confirmed",
-                    is_no_show=False,
                     google_event_id=series.google_event_id,
                     **occurrence_policy(series),
                     payer=series.payer,
@@ -631,7 +630,7 @@ def apply_booking_time_scope(query, time_min: datetime | None, time_max: datetim
     has no real occurrence timestamp to scope this way directly (see apply_series_time_scope)."""
     assert query.column_descriptions[0]["entity"] is Booking, "apply_booking_time_scope only applies to Booking queries"
     if not include_cancelled:
-        query = query.filter(Booking.status == "confirmed")
+        query = query.filter(Booking.status.in_(("confirmed", "no_show")))  # a no-show still happened
     if time_min is not None:
         query = query.filter(Booking.start >= time_min)
     if time_max is not None:

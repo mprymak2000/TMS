@@ -192,7 +192,7 @@ else:
 # PYTHON-side default (Column(..., default=...)), which SQLAlchemy applies on ORM writes but
 # raw SQL bypasses completely. Miss one and this script dies on a NOT NULL violation — there's
 # no static check that catches it. As of now that set is:
-#   bookings        public_id, status, is_no_show, sms_opt_in
+#   bookings        public_id, status, sms_opt_in
 #   booking_series  public_id, freq, interval, sms_opt_in
 # Add a NOT NULL column with a Python-side default to either model and it must be added here too.
 # To list the current set: for each NOT NULL, non-PK column, flag any with .default set and
@@ -223,8 +223,8 @@ def insert_standalone_booking(event_date, start_time, end_time, booking_link, co
     cur.execute("""
         INSERT INTO bookings (
             public_id, tutor_id, booking_link_id, rate_id, start, "end", google_event_id, status,
-            is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+            sms_opt_in, payer_id, attendee_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed', false, %s, %s)
     """, (
         str(uuid4()), tutor_id, booking_link["id"], booking_link["rate_id"],
         to_utc(event_date, start_time), to_utc(event_date, end_time),
@@ -295,8 +295,8 @@ for week in range(8):
     cur.execute("""
         INSERT INTO bookings (
             public_id, series_id, tutor_id, booking_link_id, rate_id, start, "end", google_event_id,
-            status, is_no_show, sms_opt_in, payer_id, attendee_id
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, false, %s, %s)
+            status, sms_opt_in, payer_id, attendee_id
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'confirmed', false, %s, %s)
     """, (
         f"{series_public_id}:{int(occ_start.timestamp())}",
         series_id, tutor_id, booking_link_recurring["id"], booking_link_recurring["rate_id"],

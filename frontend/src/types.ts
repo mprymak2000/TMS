@@ -5,6 +5,8 @@ export interface Contact {
   last_name: string
   email: string | null   // null for a dependent who has none of their own
   phone: string | null
+  grade: number | null
+  birthday: string | null   // YYYY-MM-DD
   verified_at: string | null   // set once they prove the inbox; nothing writes it until auth
 }
 
@@ -28,20 +30,35 @@ export interface ContactRelationships {
   managed_by: Contact[]
 }
 
-// One stint of being a client here. Many per contact, at most one open — clients leave for the
-// summer and come back, sometimes at a new rate, and terms belong to the stint rather than the
-// person. `ended_on` null means it's the current one.
+export type RateUnit = 'per_session' | 'per_hour' | 'per_month'
+
+// A named, immutable price. Only the name can change; archived = not offered for new sign-ups or links.
+export interface Rate {
+  id: number
+  name: string
+  amount: number
+  unit: RateUnit
+  included_minutes: number | null   // monthly only
+  overage_amount: number | null     // monthly only
+  archived_at: string | null
+}
+
+// One dated row: this rate, from this date. Never edited; a change is a new row.
+export interface EnrollmentRate {
+  id: number
+  effective_from: string
+  rate: Rate
+}
+
+// An arrangement a client has: many per contact over time, never overlapping. UTC timestamps.
 export interface Enrollment {
   id: number
   contact_id: number
-  started_on: string
-  ended_on: string | null
-  rate_unit: 'per_session' | 'per_hour' | 'per_month' | null
-  rate: number | null
-  rate_id: number | null
+  started_at: string
+  ended_at: string | null   // null = still enrolled; a subscription's is set only by cancel
   payer_id: number | null
-  grade: number | null
-  birthday: string | null
+  rates: EnrollmentRate[]   // oldest first; rows after the current one are scheduled changes
+  current_rate: Rate
 }
 
 export interface Tutor {
@@ -124,8 +141,8 @@ export interface BookingLink {
   expires_on: string | null
   booker_can_set_recur_until: boolean
   booker_can_set_count: boolean
-  price: number | null
-  price_unit: 'per_session' | 'per_hour' | null
+  rate_id: number | null   // hourly or per session only
+  rate: Rate | null
   buffer_minutes: number | null
   interval_minutes: number | null
   cancel_mode: string
@@ -164,8 +181,7 @@ export interface Booking {
   guest_reminder_phone: string | null   // frozen for guests; null once the contact is claimed
   start: string
   end: string
-  status: string
-  is_no_show: boolean
+  status: string   // confirmed | no_show | cancelled | rescheduled
   rescheduled_to: string | null
   rescheduled_from: string | null
   google_event_id: string
@@ -298,7 +314,9 @@ export interface Invoice {
   id: string              // public_id
   payer_id: number
   payer_name: string
-  period_start: string | null   // null = ad-hoc, not tied to a period
+  payer_email: string | null
+  subscription_enrollment_id: number | null   // set on subscription invoices only
+  period_start: string | null   // UTC, half-open [start, end); null = ad-hoc
   period_end: string | null
   status: 'draft' | 'finalized' | 'void'
   payment_status: 'unpaid' | 'paid'
@@ -309,11 +327,55 @@ export interface Invoice {
   created: string
   lines: InvoiceLine[]
   unpriced_count: number   // finalize refuses until 0
+  diff: InvoiceDiff | null   // drafts only, on GET /invoices/{id}
 }
 
 export interface InvoicePagedResponse {
   items: Invoice[]
   total: number
+}
+
+// How a draft differs from drafting it fresh now. Refresh applies all of it; finalize needs it clean.
+export interface DiffLine {
+  line_id: number | null   // null for a line that doesn't exist yet (new)
+  description: string
+  amount: number | null
+  booking_start: string | null
+  booking_end: string | null
+}
+
+export interface DiffChange {
+  line_id: number
+  was: DiffLine
+  now: DiffLine
+  drops_adjustment: boolean
+}
+
+export interface InvoiceDiff {
+  changed: DiffChange[]
+  gone: DiffLine[]
+  new: DiffLine[]
+  is_clean: boolean
+}
+
+export interface InvoiceRefreshResponse {
+  invoice: Invoice
+  applied: InvoiceDiff
+}
+
+// GET /invoices/missed: what should have been billed and wasn't
+export interface MissedCycle {
+  enrollment_id: number
+  cycle_start: string
+}
+
+export interface Missed {
+  calendar_sessions: Booking[]
+  calendar_items: InvoiceItem[]
+  subscription_sessions: Booking[]
+  subscription_items: InvoiceItem[]
+  cycles: MissedCycle[]
+  count: number
 }
 
 // An amount with no session behind it, billed by the period its issued_at falls in.
@@ -327,13 +389,6 @@ export interface InvoiceItem {
   created: string
 }
 
-// Immutable: a change inserts a new row. Nameless by design.
-export interface Price {
-  id: number
-  amount: number
-  unit: 'per_session' | 'per_hour' | 'per_month'
-  archived_at: string | null
-}
 
 
 

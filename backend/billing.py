@@ -112,7 +112,7 @@ def billable_filter(invoice_id: int | None = None):
         _booking_unbilled_or_on(invoice_id),
         Booking.start < datetime.now(UTC),
         ~Booking.covering_enrollment.has(is_subscription()),
-        or_(Booking.status == "confirmed", Booking.charge.isnot(None)),
+        or_(Booking.status.in_(("confirmed", "no_show")), Booking.charge.isnot(None)),  # a no-show bills like confirmed
     )
 
 
@@ -202,13 +202,14 @@ def calendar_payers(db: Session, at: datetime, settings, skip_invoiced: bool = F
 
 def _usage_sessions(enrollment: Enrollment, usage_start: datetime, usage_end: datetime, invoice_id: int | None = None):
     """SQL: the enrollment's unbilled sessions in one cycle (or on this draft, see
-    _booking_unbilled_or_on). Confirmed and cancelled both use the allowance; rescheduled-away rows don't."""
+    _booking_unbilled_or_on). Confirmed, no-show and cancelled all use the allowance; rescheduled-away
+    rows don't."""
     return select(Booking).where(
         _booking_unbilled_or_on(invoice_id),               # not billed yet, or on this draft
         Booking.attendee_id == enrollment.contact_id,      # this client's
         Booking.start >= usage_start,                      # inside the cycle
         Booking.start < usage_end,
-        Booking.status.in_(("confirmed", "cancelled")),    # not rescheduled away
+        Booking.status != "rescheduled",                   # not rescheduled away
     )
 
 
@@ -690,7 +691,7 @@ def missed(db: Session, settings) -> Missed:
         ~Booking.invoice_line.has(),                         # unbilled
         Booking.start < now,                                 # already happened
         Booking.covering_enrollment.has(is_subscription()),  # on a subscription at the time
-        Booking.status.in_(("confirmed", "cancelled")),      # not rescheduled away
+        Booking.status != "rescheduled",                     # not rescheduled away
     ).order_by(Booking.start)).all()
 
     # Subscription invoice items, filtered by cycle below

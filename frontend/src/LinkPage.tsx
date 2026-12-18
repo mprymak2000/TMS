@@ -9,6 +9,7 @@ import { useToast } from './useToast'
 import Toast from './Toast'
 import BookingTypePicker from './BookingTypePicker'
 import PolicyModeField, { WINDOW_MODES } from './PolicyModeField'
+import { RateSelect } from './RateSelect'
 
 
 // Trailing hyphens survive typing ("my-" en route to "my-link") and are trimmed at save.
@@ -38,8 +39,7 @@ interface FormState {
     maxDurationMinutes: number | null
     bufferMinutes: number | null
     intervalMinutes: number | null
-    price: number | null
-    priceUnit: string | null
+    rateId: number | null
     cancelMode: string
     cancelNoticeMinutes: number | null
     rescheduleMode: string
@@ -64,7 +64,6 @@ interface FormErrors {
     tutorRows?: string
     cancelNoticeMinutes?: string
     rescheduleNoticeMinutes?: string
-    priceUnit?: string
 }
 
 interface FormTouched {
@@ -92,8 +91,7 @@ const buildInitial = (link: BookingLink | null): FormState => ({
     maxDurationMinutes: link?.max_duration_minutes ?? null,
     bufferMinutes: link?.buffer_minutes ?? null,
     intervalMinutes: link?.interval_minutes ?? null,
-    price: link?.price ?? null,
-    priceUnit: link?.price_unit ?? null,
+    rateId: link?.rate_id ?? null,
     cancelMode: link?.cancel_mode ?? 'auto',
     cancelNoticeMinutes: link?.cancel_notice_minutes ?? null,
     rescheduleMode: link?.reschedule_mode ?? 'auto',
@@ -127,8 +125,6 @@ const validate = (f: FormState): FormErrors => {
         errs.cancelNoticeMinutes = 'Notice period is required'
     if (f.rescheduleMode && WINDOW_MODES.includes(f.rescheduleMode) && !(f.rescheduleNoticeMinutes && f.rescheduleNoticeMinutes > 0))
         errs.rescheduleNoticeMinutes = 'Notice period is required'
-    // The backend rejects an amount with no unit: 60 says nothing without per-session or per-hour.
-    if (f.price !== null && !f.priceUnit) errs.priceUnit = 'Pick a unit'
     return errs
 }
 
@@ -261,8 +257,7 @@ const LinkPage = () => {
         max_duration_minutes: form.maxDurationMinutes,
         buffer_minutes: form.bufferMinutes,
         interval_minutes: form.intervalMinutes,
-        price: form.price,
-        price_unit: form.priceUnit,
+        rate_id: form.rateId,
         cancel_mode: form.cancelMode,
         cancel_notice_minutes: form.cancelNoticeMinutes,
         reschedule_mode: form.rescheduleMode,
@@ -332,7 +327,7 @@ const LinkPage = () => {
         recurrence: !!(errors.recurCount),
         hosts: !!errors.tutorRows,
         cancellation: !!(errors.cancelNoticeMinutes || errors.rescheduleNoticeMinutes),
-        booking: !!errors.priceUnit,
+        booking: false,
     }
 
     const NAV_ITEMS = [
@@ -798,30 +793,17 @@ const LinkPage = () => {
                         {/* BOOKING */}
                         {activeTab === 'booking' && <>
                             <Group title="Pricing">
-                                <div className="p-4 flex gap-3 items-start">
-                                    <NumberInput
-                                        label="Price ($)"
-                                        description="Charged when the client has no rate of their own"
-                                        placeholder="Free / contact for pricing"
-                                        size="sm"
-                                        value={form.price ?? ''}
-                                        onChange={val => handleNumericField('price', val)}
-                                        min={0} decimalScale={2} className="w-44"
+                                <div className="p-4 max-w-md">
+                                    <RateSelect
+                                        label="Rate"
+                                        units={['per_session', 'per_hour']}
+                                        value={form.rateId}
+                                        onChange={id => setForm(f => ({ ...f, rateId: id }))}
                                     />
-                                    <Select
-                                        label="Per"
-                                        placeholder="Pick one"
-                                        size="sm"
-                                        data={[
-                                            { value: 'per_session', label: 'Session' },
-                                            { value: 'per_hour', label: 'Hour' },
-                                        ]}
-                                        value={form.priceUnit}
-                                        onChange={val => setForm(f => ({ ...f, priceUnit: val }))}
-                                        clearable
-                                        className="w-40"
-                                        error={errors.priceUnit}
-                                    />
+                                    <p className="text-xs text-gray-400 mt-1.5">
+                                        Charged when the client has no enrollment of their own. Changing it reaches new bookings only.
+                                        Without one, a session from this link is unpriced until you set its price on the invoice.
+                                    </p>
                                 </div>
                             </Group>
 
