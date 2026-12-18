@@ -1,5 +1,5 @@
 import { Menu } from '@mantine/core'
-import { IconDotsVertical, IconRepeat } from '@tabler/icons-react'
+import { IconDotsVertical, IconNote, IconRepeat } from '@tabler/icons-react'
 import type { Booking, Contact, Tutor, BookingLink, BookingType } from './types'
 import { attendeeName, formatTime, tutorBubbleClass, tutorInitials } from './utils'
 import { useBookingActions } from './useBookingActions'
@@ -90,6 +90,9 @@ const BookingRow = ({ booking, tutor, bookingLink, bookingType, bookingTypes, re
                         {formatTime(booking.start)} – {formatTime(booking.end)}
                         {booking.series_id && (
                             <IconRepeat size={13} stroke={2.2} className="inline-block ml-1.5 -mt-0.5 text-gray-400" aria-label="Recurring" />
+                        )}
+                        {booking.description && (
+                            <IconNote size={13} stroke={2.2} className="inline-block ml-1.5 -mt-0.5 text-gray-400" aria-label="Has a description" />
                         )}
                     </span>
                     <span className={`flex-1 min-w-0 truncate ml-6 text-sm ${status.name}`}>
@@ -209,6 +212,12 @@ const BookingRow = ({ booking, tutor, bookingLink, bookingType, bookingTypes, re
                             )}
                         </span>
                     </div>
+                    {booking.description && (
+                        <div className="flex items-baseline gap-2 text-sm">
+                            <span className="w-20 shrink-0 text-gray-400">Description</span>
+                            <span className="text-gray-700 whitespace-pre-wrap">{booking.description}</span>
+                        </div>
+                    )}
                 </div>
             )}
 

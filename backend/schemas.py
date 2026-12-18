@@ -728,6 +728,7 @@ class BookingResponse(BaseModel):
     end: datetime
     status: str  # confirmed | no_show | cancelled | rescheduled
     charge: float | None = None
+    description: str | None = None
     rescheduled_to: str | None = Field(default=None, validation_alias="rescheduled_to_public_id")
     rescheduled_from: str | None = Field(default=None, validation_alias="rescheduled_from_public_id")
     google_event_id: str
@@ -856,6 +857,8 @@ class BookingUpdate(_Input):
     # Editing them per booking would fork one person into a different record on every session.
     # Null bills this session normally; 0 is a deliberate freebie.
     charge: float | None = Field(default=None, ge=0)
+    # Admin note. Null clears it.
+    description: str | None = None
 
     @model_validator(mode="after")
     def validate_policy(self):

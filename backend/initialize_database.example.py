@@ -1,8 +1,9 @@
 import requests
 import psycopg2
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+from dateutil.relativedelta import relativedelta
 
 API = "http://localhost:8000"
 DB_URL = "postgresql://postgres:password@localhost:5432/tms"
@@ -306,8 +307,140 @@ for week in range(8):
     ))
 
 conn.commit()
+print("\n5 standalone bookings (one past, one fully blocking a day) + 1 recurring series (8 occurrences) created.")
+
+# Billing data: the month before last is billed, last month is left to draft, and this month so far
+# has sessions to pick.
+today = datetime.now(tz).date()
+this_month = today.replace(day=1)
+last_month = this_month - relativedelta(months=1)
+billed_month = this_month - relativedelta(months=2)
+
+
+def at(day, hour, minute=0):
+    """Local wall clock on a date, as UTC."""
+    return datetime.combine(day, time(hour, minute), tz).astimezone(UTC)
+
+
+def weekly(weekday, start_day):
+    """Every given weekday from start_day up to yesterday."""
+    day = start_day + timedelta(days=(weekday - start_day.weekday()) % 7)
+    while day < today:
+        yield day
+        day += timedelta(days=7)
+
+
+def new_contact(first, email):
+    r = requests.post(f"{API}/contacts/", json={"first_name": first, "last_name": "Demo", "email": email})
+    r.raise_for_status()
+    contact_ids[first] = r.json()["id"]
+    return r.json()["id"]
+
+
+def enroll(first, started_at, rate):
+    cur.execute("INSERT INTO enrollments (contact_id, started_at) VALUES (%s, %s) RETURNING id",
+                (contact_ids[first], started_at))
+    cur.execute("INSERT INTO enrollment_rates (enrollment_id, effective_from, rate_id) VALUES (%s, %s, %s)",
+                (cur.fetchone()[0], started_at, rate))
+
+
+def add_booking(attendee, payer, start, minutes, status="confirmed", charge=None, priced=True):
+    link = booking_link_standalone
+    cur.execute("""
+        INSERT INTO bookings (public_id, tutor_id, booking_link_id, start, "end", google_event_id,
+            status, charge, rate_id, cancel_mode, cancel_notice_minutes, reschedule_mode,
+            reschedule_notice_minutes, payer_id, attendee_id, sms_opt_in)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+    """, (str(uuid4()), tutor_id, link["id"], start, start + timedelta(minutes=minutes),
+          "demo-billing-fake-event-id", status, charge, link["rate_id"] if priced else None,
+          link["cancel_mode"], link["cancel_notice_minutes"],
+          link["reschedule_mode"], link["reschedule_notice_minutes"],
+          contact_ids[payer], contact_ids[attendee]))
+
+
+# A parent paying for two children, both hourly
+new_contact("Parent", "parent@example.com")
+for child in ("Kid1", "Kid2"):
+    new_contact(child, None)
+    enroll(child, at(billed_month, 0), rate_id(60, "per_hour"))
+    cur.execute("INSERT INTO contact_managers (manager_id, managed_id) VALUES (%s, %s)",
+                (contact_ids["Parent"], contact_ids[child]))
+    cur.execute("UPDATE enrollments SET payer_id = %s WHERE contact_id = %s",
+                (contact_ids["Parent"], contact_ids[child]))
+
+# A subscriber: 4 hours a month, renewing on the 5th
+r = requests.post(f"{API}/rates/", json={"name": "Monthly, 4 hours", "amount": 300, "unit": "per_month",
+                                          "included_minutes": 240, "overage_amount": 70})
+r.raise_for_status()
+new_contact("Subscriber", "subscriber@example.com")
+sub_start = at(last_month.replace(day=5), 0)
+enroll("Subscriber", sub_start, r.json()["id"])
+
+# A guest with no enrollment
+new_contact("Guest", "guest@example.com")
+
+# Weekly regulars: attendee, payer, weekday (0 = Monday), hour, minute, minutes
+regulars = [
+    ("Jane", "Jane", 0, 16, 0, 60),
+    ("John", "John", 1, 17, 0, 90),
+    ("Kid1", "Parent", 3, 18, 0, 60),
+    ("Kid2", "Parent", 3, 19, 0, 60),
+    ("Subscriber", "Subscriber", 2, 15, 0, 60),
+    ("Subscriber", "Subscriber", 4, 15, 0, 60),
+]
+# Exceptions by (attendee, nth session last month): status and charge
+exceptions = {
+    ("Jane", 1): ("no_show", None),
+    ("John", 2): ("cancelled", 40),       # late-cancel fee
+    ("Kid1", 0): ("cancelled", None),     # not billed
+    ("Kid2", 3): ("confirmed", 0),        # waived
+}
+for attendee, payer, weekday, hour, minute, minutes in regulars:
+    # The subscriber's sessions start with the subscription
+    first_day = sub_start.astimezone(tz).date() if attendee == "Subscriber" else billed_month
+    n = 0
+    for day in weekly(weekday, first_day):
+        status, charge = "confirmed", None
+        if day >= last_month:
+            status, charge = exceptions.get((attendee, n), (status, charge))
+            n += 1
+        add_booking(attendee, payer, at(day, hour, minute), minutes, status, charge)
+
+# The guest: a lesson with no price yet
+add_booking("Guest", "Guest", at(last_month.replace(day=17), 12), 60, priced=False)
+conn.commit()
 cur.close()
 conn.close()
-print("\n5 standalone bookings (one past, one fully blocking a day) + 1 recurring series (8 occurrences) created.")
+
+# Invoice items last month: a family fee, and a credit for one client
+for body in [
+    {"payer_id": contact_ids["Parent"], "description": "Workbooks", "amount": 35},
+    {"payer_id": contact_ids["Jane"], "attendee_id": contact_ids["Jane"],
+     "description": "Goodwill credit", "amount": -20},
+]:
+    r = requests.post(f"{API}/invoice-items/", json={**body, "issued_at": at(last_month.replace(day=15), 12).isoformat()})
+    r.raise_for_status()
+
+# The month before last is billed: finalized and paid, except one left unpaid and one voided
+r = requests.post(f"{API}/invoices/calendar", json={"cycle": at(billed_month.replace(day=15), 12).isoformat()})
+r.raise_for_status()
+for invoice in r.json():
+    url = f"{API}/invoices/{invoice['id']}"
+    requests.put(f"{url}/status", json={"status": "finalized"}).raise_for_status()
+    if invoice["payer_id"] == contact_ids["John"]:
+        # Voided: its sessions are unbilled again and show as missed
+        requests.put(f"{url}/status", json={"status": "void"}).raise_for_status()
+    elif invoice["payer_id"] != contact_ids["Parent"]:
+        requests.put(f"{url}/payment", json={"payment_status": "paid"}).raise_for_status()
+
+# A session logged after its month was billed: shows as missed
+conn = psycopg2.connect(DB_URL)
+cur = conn.cursor()
+add_booking("Jane", "Jane", at(billed_month.replace(day=28), 11), 60)
+conn.commit()
+cur.close()
+conn.close()
+
+print(f"Billing data seeded: {billed_month:%B} billed, {last_month:%B} to draft")
 print("Note: these have fake google_event_id values — reschedule/cancel on them will")
 print("fail without a real GOOGLE_SERVICE_ACCOUNT_JSON configured in .env.")

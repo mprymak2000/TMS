@@ -232,7 +232,7 @@ Lessons are being retired (low priority); this still works but nothing new build
 
 **Booking system** (`routers/bookings.py`):
 - `POST /bookings/` — creates Google Calendar event first, then DB record atomically. Recurring event types: creates one RRULE Google Calendar event + one `BookingSeries` row + one `Booking` row per occurrence (generated inline via a loop). Standalone: one event + one `Booking` row. If DB fails, compensating delete on Calendar. If compensating delete also fails, logs warning.
-- `PUT /bookings/{id}` — plain-column update (charge, kind label, governing link, policy). No Google Calendar calls.
+- `PUT /bookings/{id}` — plain-column update (charge, description, kind label, governing link, policy). No Google Calendar calls. `description` is an admin note, kept on reschedule.
 - `POST /bookings/{id}/no-show` / `DELETE .../no-show` — mark or undo a no-show: `status` goes `confirmed` ↔ `no_show`. Only a session that has started; refused while it's on a finalized invoice. A no-show stays on the timeline and bills like `confirmed` (full price, or allowance on a subscription); forgiving one is undo, then cancel.
 - `POST /bookings/{booking_id}/reschedule` — atomic saga: for series bookings, patches specific RRULE instance via `events().instances()`; for standalone, creates new event + deletes old. Inserts new `Booking` row, soft-deletes old (`status='rescheduled'`, `rescheduled_to=new_id`).
 - `DELETE /bookings/{id}` — soft-delete one occurrence (`status='cancelled'`). For series: patches specific RRULE instance cancelled via `events().instances()`. For standalone: deletes calendar event.

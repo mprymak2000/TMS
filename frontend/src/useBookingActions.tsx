@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Button, Menu, NumberInput, Select } from '@mantine/core'
+import { Button, Menu, NumberInput, Select, Textarea } from '@mantine/core'
 import AppModal, { ModalFooter } from './AppModal'
-import { IconCalendarEvent, IconRefresh, IconBan, IconTrash, IconUserOff, IconAlertCircle, IconLink, IconShieldCog, IconCurrencyDollar } from '@tabler/icons-react'
+import { IconCalendarEvent, IconRefresh, IconBan, IconTrash, IconUserOff, IconAlertCircle, IconLink, IconShieldCog, IconCurrencyDollar, IconNote } from '@tabler/icons-react'
 import { useNavigate } from 'react-router-dom'
 import type { Booking, BookingLink, BookingType } from './types'
 import { formatDate, extractError, attendeeName, bookingPayload } from './utils'
@@ -45,6 +45,8 @@ export const useBookingActions = ({
     const [editingCharge, setEditingCharge] = useState(false)
     // '' is "bill it normally" (null on the wire); 0 is a deliberate freebie. Two different things.
     const [charge, setCharge] = useState<number | string>(booking.charge ?? '')
+    const [editingDescription, setEditingDescription] = useState(false)
+    const [description, setDescription] = useState(booking.description ?? '')
 
     // The roster includes archived links so existing rows can resolve their source — but an
     // archived link is never a valid target to move a booking onto.
@@ -206,6 +208,33 @@ export const useBookingActions = ({
         }
     }
 
+    const handleDescription = async () => {
+        setIsSubmitting(true)
+        try {
+            const res = await fetch(`${import.meta.env.VITE_API_URL}/bookings/${booking.id}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    ...bookingPayload(booking),
+                    description: description.trim() === '' ? null : description.trim(),
+                }),
+            })
+            if (!res.ok) {
+                onError(extractError(await res.json(), 'Failed to save the description.'))
+                return
+            }
+            const updated = await res.json()
+            setEditingDescription(false)
+            if (onBookingUpdated) onBookingUpdated(updated)
+            else onRefresh('Description updated')
+        } catch (error) {
+            console.error(error)
+            onError('Failed to save the description.')
+        } finally {
+            setIsSubmitting(false)
+        }
+    }
+
     const handleNoShow = async () => {
         try {
             const res = await fetch(`${import.meta.env.VITE_API_URL}/bookings/${booking.id}/no-show`, { method: 'POST' })
@@ -300,6 +329,9 @@ export const useBookingActions = ({
             <Menu.Item leftSection={<IconCurrencyDollar size={14} />} onClick={() => { setCharge(booking.charge ?? ''); setEditingCharge(true) }}>
                 {booking.charge === null ? 'Set a charge' : 'Change the charge'}
             </Menu.Item>
+            <Menu.Item leftSection={<IconNote size={14} />} onClick={() => { setDescription(booking.description ?? ''); setEditingDescription(true) }}>
+                {booking.description === null ? 'Add a description' : 'Edit the description'}
+            </Menu.Item>
             {booking.status === 'no_show' ? (
                 <Menu.Item leftSection={<IconUserOff size={14} />} onClick={handleUndoNoShow}>
                     Undo no-show
@@ -346,6 +378,22 @@ export const useBookingActions = ({
                 <ModalFooter>
                     <Button variant="subtle" color="gray" onClick={() => setEditingCharge(false)}>Cancel</Button>
                     <Button loading={isSubmitting} onClick={handleCharge}>Save</Button>
+                </ModalFooter>
+            </AppModal>
+
+            <AppModal opened={editingDescription} onClose={() => setEditingDescription(false)}
+                title="Description"
+                caption="A note about this session. Only admins see it.">
+                <Textarea
+                    value={description}
+                    onChange={e => setDescription(e.currentTarget.value)}
+                    autosize
+                    minRows={3}
+                    placeholder="e.g. Came 30 minutes late"
+                />
+                <ModalFooter>
+                    <Button variant="subtle" color="gray" onClick={() => setEditingDescription(false)}>Cancel</Button>
+                    <Button loading={isSubmitting} onClick={handleDescription}>Save</Button>
                 </ModalFooter>
             </AppModal>
 

@@ -194,6 +194,7 @@ export interface Booking {
   reschedule_action: 'auto' | 'request' | 'blocked'
   request: BookingRequest | null
   charge: number | null
+  description: string | null  // admin note
   // Only set by GET /bookings/?billable=true: what it would bill now. Null there means unpriced.
   billable_amount: number | null
 }

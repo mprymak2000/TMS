@@ -77,6 +77,7 @@ export const bookingPayload = (b: Booking) => ({
     // Carried for the same reason as the rest: left out, BookingUpdate defaults it to null, so
     // changing the type would quietly erase a charge override.
     charge: b.charge,
+    description: b.description,
 })
 
 export const seriesPayload = (s: BookingSeries) => ({

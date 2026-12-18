@@ -631,6 +631,7 @@ def _reschedule_booking(db_booking: Booking, booking_in: BookingReschedule, db: 
         # Off the old row, not the link — moving a session must not restate its terms.
         **occurrence_policy(db_booking),
         rate_id=db_booking.rate_id,
+        description=db_booking.description,
         payer_id=db_booking.payer_id,
         attendee_id=db_booking.attendee_id,
         sms_opt_in=db_booking.sms_opt_in,
@@ -777,7 +778,7 @@ def update_booking_series(id: str, booking_in: BookingSeriesUpdate, db: Session 
 
 @router.put("/{ref}", response_model=BookingResponse)
 def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
-    """Plain-column update: charge, kind label, governing link, policy. No-show has its own route.
+    """Plain-column update: charge, description, kind label, governing link, policy. No-show has its own route.
     On a draft invoice the draft flags the change; on a finalized one it's refused (void first)."""
     db_booking = resolve_ref(ref, db, settings)
     _require_not_finalized(db, db_booking)

@@ -597,6 +597,8 @@ class Booking(Base):
     status = Column(String, nullable=False, default="confirmed")
     # Ultimate price override (including rate_id below). Null bills normally (no price override); 0 is a deliberate freebie. No default.
     charge = Column(Numeric(10, 2), nullable=True)
+    # Admin note about this session. Kept on reschedule.
+    description = Column(Text, nullable=True)
     # The link's rate, frozen at creation (off the series for an occurrence).
     # Billed only when the attendee has no enrollment covering the session; otherwise their enrollment's rate is.
     rate_id = Column(Integer, ForeignKey("rates.id"), nullable=True)

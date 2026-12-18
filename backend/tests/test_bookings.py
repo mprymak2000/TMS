@@ -594,6 +594,24 @@ def test_reschedule_standalone(client):
     assert original_updated["rescheduled_to"] == new_booking["id"]
 
 
+def test_a_description_is_set_and_kept_on_reschedule(client):
+    tutor, booking_link = setup_standalone(client)
+    payload = {**booking_payload, "tutor_id": tutor["id"], "booking_link_id": booking_link["id"]}
+    with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
+        original = client.post("/bookings/", json=payload).json()
+        assert original["description"] is None
+        updated = client.put(f"/bookings/{original['id']}", json={
+            "booking_link_id": booking_link["id"],
+            "cancel_mode": "auto",
+            "reschedule_mode": "auto",
+            "description": "Came 30 minutes late",
+        })
+        assert updated.status_code == 200
+        assert updated.json()["description"] == "Came 30 minutes late"
+        moved = client.post(f"/bookings/{original['id']}/reschedule", json={**reschedule_payload, "tutor_id": tutor["id"]})
+    assert moved.json()["description"] == "Came 30 minutes late"
+
+
 def test_reschedule_not_found(client):
     tutor = client.post("/tutors/", json=tutor_payload).json()
     with patch("routers.bookings.get_calendar_service", return_value=mock_calendar_service()):
