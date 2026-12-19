@@ -16,7 +16,7 @@ const PAGE_SIZE = 50
 const STATUS_STYLE = {
     draft: 'bg-gray-100 text-gray-600',
     finalized: 'bg-indigo-50 text-indigo-700',
-    void: 'bg-gray-50 text-gray-400 line-through',
+    void: 'bg-gray-50 text-gray-400',
 } as const
 
 const PAYMENT_STYLE = {
