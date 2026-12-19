@@ -1,8 +1,9 @@
 import { useState, useRef, useEffect } from 'react'
 import { Loader, Menu } from '@mantine/core'
 import { IconChevronDown, IconDotsVertical, IconCalendarStats, IconBan, IconTrash, IconArrowBackUp, IconPlus, IconMinus, IconShieldCog } from '@tabler/icons-react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useOutletContext } from 'react-router-dom'
 import type { Booking, BookingSeries, Tutor, BookingLink, BookingType } from './types'
+import type { BookingsOutletContext } from './BookingsLayout'
 import { attendeeName, extractError, formatDate, formatShortDate, formatTime, formatUTCTime, weekdayOf, timeOf, seriesPayload } from './utils'
 import { statusConfig } from './BookingRow'
 import { useBookingActions } from './useBookingActions'
@@ -37,7 +38,7 @@ const OccurrenceCard = ({
     isNext: boolean
     onRefresh: (msg: string) => void
     onError: (msg: string) => void
-    onBookingUpdated: (booking: Booking) => void
+    onBookingUpdated: (booking: Booking, message?: string) => void
 }) => {
     const { isPast, menuItems, modals } = useBookingActions({ booking, bookingLink, bookingLinks, onRefresh, onError, onBookingUpdated })
     const cfg = statusConfig(booking, isPast)
@@ -185,6 +186,7 @@ interface SeriesRowProps {
 }
 
 const SeriesRow = ({ series, tutor, tutors, bookingLink, bookingTypes, reloadBookingTypes, onSeriesUpdated, bookingLinks, onRefresh, onError, onCancelSeries, onPermanentDeleteSeries, expanded, onToggleExpand, includeCancelled = true }: SeriesRowProps) => {
+    const { showToast } = useOutletContext<BookingsOutletContext>()
     // Relabelling a series carries to every occurrence, past included — the backend does the
     // cascade; picking the series is what says "all of it".
     const [editingPolicy, setEditingPolicy] = useState(false)
@@ -206,8 +208,10 @@ const SeriesRow = ({ series, tutor, tutors, bookingLink, bookingTypes, reloadBoo
             }
             const updated = await res.json()
             setEditingPolicy(false)
-            if (onSeriesUpdated) onSeriesUpdated(updated)
-            else onRefresh('Policy updated')
+            if (onSeriesUpdated) {
+                onSeriesUpdated(updated)
+                showToast('Policy updated')
+            } else onRefresh('Policy updated')
         } catch {
             onError('An unknown error occurred while updating policy')
         } finally {
@@ -227,8 +231,10 @@ const SeriesRow = ({ series, tutor, tutors, bookingLink, bookingTypes, reloadBoo
                 return
             }
             const updated = await res.json()
-            if (onSeriesUpdated) onSeriesUpdated(updated)
-            else onRefresh('Type updated')
+            if (onSeriesUpdated) {
+                onSeriesUpdated(updated)
+                showToast('Type updated')
+            } else onRefresh('Type updated')
         } catch (error) {
             console.error(error)
             onError('Failed to change type.')
@@ -415,7 +421,10 @@ const SeriesRow = ({ series, tutor, tutors, bookingLink, bookingTypes, reloadBoo
                                     isNext={i === 0}
                                     onRefresh={onRefresh}
                                     onError={onError}
-                                    onBookingUpdated={updated => setOccurrences(prev => prev.map(x => x.id === updated.id ? updated : x))}
+                                    onBookingUpdated={(updated, message) => {
+                                        setOccurrences(prev => prev.map(x => x.id === updated.id ? updated : x))
+                                        if (message) showToast(message)
+                                    }}
                                 />
                             ))}
                             {occurrences.length === 0 && (

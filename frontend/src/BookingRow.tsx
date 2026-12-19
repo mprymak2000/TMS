@@ -19,7 +19,7 @@ interface BookingRowProps {
     onRefresh: (msg: string) => void
     onError: (msg: string) => void
     onReviewRequest?: (booking: Booking) => void
-    onBookingUpdated?: (booking: Booking) => void
+    onBookingUpdated?: (booking: Booking, message?: string) => void
     compact?: boolean
 }
 

@@ -716,11 +716,12 @@ const ScheduleTab = () => {
                                                 bookingType={bookingTypes.find(t => t.id === b.booking_type_id)}
                                                 bookingTypes={bookingTypes}
                                                 reloadBookingTypes={reloadBookingTypes}
-                                                onBookingUpdated={updated => {
+                                                onBookingUpdated={(updated, message) => {
                                                     // Optimistic: the row updates instantly, then a
                                                     // silent refetch reconciles the facet options.
                                                     setBookings(prev => prev.map(x => x.id === updated.id ? updated : x))
                                                     loadBookings({ silent: true })
+                                                    if (message) showToast(message)
                                                 }}
                                                 bookingLinks={bookingLinks}
                                                 expanded={expandedId === b.id}

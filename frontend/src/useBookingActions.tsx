@@ -20,7 +20,7 @@ interface UseBookingActionsOptions {
     onRefresh: (msg: string) => void
     onError: (msg: string) => void
     onReviewRequest?: (booking: Booking) => void
-    onBookingUpdated?: (booking: Booking) => void   // replace one row instead of refetching the list
+    onBookingUpdated?: (booking: Booking, message?: string) => void   // replace one row instead of refetching the list
 }
 
 export const useBookingActions = ({
@@ -74,7 +74,7 @@ export const useBookingActions = ({
             const updated = await res.json()
             setEditingPolicy(false)
             // Update this row in place rather than refetching the list — nothing else changed.
-            if (onBookingUpdated) onBookingUpdated(updated)
+            if (onBookingUpdated) onBookingUpdated(updated, 'Policy updated')
             else onRefresh('Policy updated')
         } catch {
             onError('An unknown error occurred while updating policy')
@@ -173,7 +173,7 @@ export const useBookingActions = ({
             // with a silent revalidation, so the facet options still reconcile — the list just
             // never gets replaced by a spinner on the way.
             const updated = await res.json()
-            if (onBookingUpdated) onBookingUpdated(updated)
+            if (onBookingUpdated) onBookingUpdated(updated, 'Type updated')
             else onRefresh('Type updated')
         } catch (error) {
             console.error(error)
@@ -198,7 +198,7 @@ export const useBookingActions = ({
             }
             const updated = await res.json()
             setEditingCharge(false)
-            if (onBookingUpdated) onBookingUpdated(updated)
+            if (onBookingUpdated) onBookingUpdated(updated, 'Charge updated')
             else onRefresh('Charge updated')
         } catch (error) {
             console.error(error)
@@ -225,8 +225,8 @@ export const useBookingActions = ({
             }
             const updated = await res.json()
             setEditingDescription(false)
-            if (onBookingUpdated) onBookingUpdated(updated)
-            else onRefresh('Description updated')
+            if (onBookingUpdated) onBookingUpdated(updated, 'Description saved')
+            else onRefresh('Description saved')
         } catch (error) {
             console.error(error)
             onError('Failed to save the description.')
