@@ -344,15 +344,16 @@ def enroll(first, started_at, rate):
                 (cur.fetchone()[0], started_at, rate))
 
 
-def add_booking(attendee, payer, start, minutes, status="confirmed", charge=None, priced=True):
+def add_booking(attendee, payer, start, minutes, status="confirmed", charge=None, priced=True,
+                description=None):
     link = booking_link_standalone
     cur.execute("""
         INSERT INTO bookings (public_id, tutor_id, booking_link_id, start, "end", google_event_id,
-            status, charge, rate_id, cancel_mode, cancel_notice_minutes, reschedule_mode,
+            status, charge, description, rate_id, cancel_mode, cancel_notice_minutes, reschedule_mode,
             reschedule_notice_minutes, payer_id, attendee_id, sms_opt_in)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
     """, (str(uuid4()), tutor_id, link["id"], start, start + timedelta(minutes=minutes),
-          "demo-billing-fake-event-id", status, charge, link["rate_id"] if priced else None,
+          "demo-billing-fake-event-id", status, charge, description, link["rate_id"] if priced else None,
           link["cancel_mode"], link["cancel_notice_minutes"],
           link["reschedule_mode"], link["reschedule_notice_minutes"],
           contact_ids[payer], contact_ids[attendee]))
@@ -395,16 +396,24 @@ exceptions = {
     ("Kid1", 0): ("cancelled", None),     # not billed
     ("Kid2", 3): ("confirmed", 0),        # waived
 }
+# Descriptions by (attendee, nth session last month)
+descriptions = {
+    ("Jane", 1): "Didn't show, no message",
+    ("John", 2): "Cancelled an hour before",
+    ("Kid2", 3): "Waived: technical issues on our side",
+}
 for attendee, payer, weekday, hour, minute, minutes in regulars:
     # The subscriber's sessions start with the subscription
     first_day = sub_start.astimezone(tz).date() if attendee == "Subscriber" else billed_month
     n = 0
     for day in weekly(weekday, first_day):
-        status, charge = "confirmed", None
+        status, charge, description = "confirmed", None, None
         if day >= last_month:
             status, charge = exceptions.get((attendee, n), (status, charge))
+            description = descriptions.get((attendee, n))
             n += 1
-        add_booking(attendee, payer, at(day, hour, minute), minutes, status, charge)
+        add_booking(attendee, payer, at(day, hour, minute), minutes, status, charge,
+                    description=description)
 
 # The guest: a lesson with no price yet
 add_booking("Guest", "Guest", at(last_month.replace(day=17), 12), 60, priced=False)
