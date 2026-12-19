@@ -779,9 +779,12 @@ def update_booking_series(id: str, booking_in: BookingSeriesUpdate, db: Session 
 @router.put("/{ref}", response_model=BookingResponse)
 def update_booking(ref: str, booking_in: BookingUpdate, db: Session = Depends(get_db), settings=Depends(get_settings)):
     """Plain-column update: charge, description, kind label, governing link, policy. No-show has its own route.
-    On a draft invoice the draft flags the change; on a finalized one it's refused (void first)."""
+    On a finalized invoice only the charge and the link are locked (void first); the rest never
+    reaches a bill. On a draft the draft flags a charge change."""
     db_booking = resolve_ref(ref, db, settings)
-    _require_not_finalized(db, db_booking)
+    new_charge = None if booking_in.charge is None else money(booking_in.charge)
+    if new_charge != db_booking.charge or booking_in.booking_link_id != db_booking.booking_link_id:
+        _require_not_finalized(db, db_booking)
     _validate_link_and_type(booking_in.booking_link_id, booking_in.booking_type_id, db)
 
     # charge is calendar-only: a subscription's fee covers everything. Only a new or changed charge

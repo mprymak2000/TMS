@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 from billing import _cycle_bounds, calendar_payers, draft_diff, due_subscription_cycles
 from conftest import TestingSessionLocal, series_rows
-from models import Booking, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine, Settings
+from models import Booking, BookingLink, Enrollment, EnrollmentRate, Invoice, InvoiceItem, InvoiceLine, Settings
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 MONTH_START = NOW.replace(day=1, hour=0, minute=0, second=0)
@@ -228,10 +228,39 @@ def _put_body(link):
     return {"booking_link_id": link["id"], "cancel_mode": "auto", "reschedule_mode": "auto", "charge": 0}
 
 
-def test_a_finalized_session_cannot_be_edited(client, link, tutor, payer):
+def test_a_finalized_session_charge_cannot_be_edited(client, link, tutor, payer):
     booking = _booking(link, tutor, payer)
     _finalized(client)
     assert client.put(f"/bookings/{booking['public_id']}", json=_put_body(link)).status_code == 409
+
+
+def test_a_finalized_session_link_cannot_be_edited(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _finalized(client)
+    with TestingSessionLocal() as db:
+        other = BookingLink(slug="other", duration_minutes=60)
+        db.add(other)
+        db.commit()
+        other_id = other.id
+    body = {**_put_body(link), "charge": None, "booking_link_id": other_id}
+    assert client.put(f"/bookings/{booking['public_id']}", json=body).status_code == 409
+
+
+def test_a_finalized_session_description_type_and_policy_can_be_edited(client, link, tutor, payer):
+    booking = _booking(link, tutor, payer)
+    _finalized(client)
+    kind = client.post("/booking_types/", json={"label": "Exam prep"}).json()
+    body = {
+        **_put_body(link),
+        "charge": None,
+        "description": "Came 30 minutes late",
+        "booking_type_id": kind["id"],
+        "cancel_mode": "blocked",
+    }
+    response = client.put(f"/bookings/{booking['public_id']}", json=body)
+    assert response.status_code == 200
+    assert response.json()["description"] == "Came 30 minutes late"
+    assert response.json()["cancel_mode"] == "blocked"
 
 
 def test_a_draft_session_can_be_edited(client, link, tutor, payer):

@@ -725,7 +725,8 @@ tests in `tests/test_invoices.py` and `tests/test_enrollments.py` check every ce
 
 | Action | Not billed | On a draft | On a finalized | Was on a voided |
 |---|---|---|---|---|
-| Session: reschedule, cancel, hard delete, `PUT /bookings/{id}` (whole PUT, labels included) | ✅ | ✅ | ❌ void first | ✅ released |
+| Session: reschedule, cancel, no-show, hard delete, `PUT /bookings/{id}` changing the charge or the link | ✅ | ✅ | ❌ void first | ✅ released |
+| Session: `PUT /bookings/{id}` changing only the description, type or policy | ✅ | ✅ | ✅ never reaches a bill | ✅ |
 | Invoice item: delete (no edit; delete and add again) | ✅ | ✅ line loses its pointer | ❌ | ✅ |
 | Enrollment: create, move dates, uncancel, rate change, delete | ✅ | ✅ | ❌ | ✅ |
 | Contact (payer): delete | ✅ if nothing else points at them | ❌ | ❌ | ❌ any invoice blocks |
@@ -761,7 +762,10 @@ their automation sweeps pending items onto the next invoice and a released mista
 again unseen. Ours can't: items are dated and each job drafts a period once. No reissue endpoint.
 
 **Billed sessions are locked, not flagged.** `_require_not_finalized` (`routers/bookings.py`) 409s on
-a session on a finalized invoice. Why lock: a reschedule makes a new row with no line, so the next
+a session on a finalized invoice. Only what can change a bill is locked: time and status (reschedule,
+cancel, no-show, delete), the charge and the link. The description, type and policy are free, since
+no line reads them. Policy stays editable because freezing it guards against link edits, not an
+admin changing one booking on purpose. Why lock: a reschedule makes a new row with no line, so the next
 draft would bill it again, and nothing re-checks a finalized invoice. Teachworks-style drift flags
 (allow the edit, flag the invoice) are a possible later phase, once credit notes exist.
 
