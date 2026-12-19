@@ -309,12 +309,13 @@ for week in range(8):
 conn.commit()
 print("\n5 standalone bookings (one past, one fully blocking a day) + 1 recurring series (8 occurrences) created.")
 
-# Billing data: the month before last is billed, last month is left to draft, and this month so far
-# has sessions to pick.
+# Billing data, all made up. Three months back and two months back are billed, last month is left
+# to draft, and this month so far has sessions to pick.
 today = datetime.now(tz).date()
 this_month = today.replace(day=1)
 last_month = this_month - relativedelta(months=1)
-billed_month = this_month - relativedelta(months=2)
+two_back = this_month - relativedelta(months=2)
+three_back = this_month - relativedelta(months=3)
 
 
 def at(day, hour, minute=0):
@@ -337,11 +338,26 @@ def new_contact(first, email):
     return r.json()["id"]
 
 
-def enroll(first, started_at, rate):
-    cur.execute("INSERT INTO enrollments (contact_id, started_at) VALUES (%s, %s) RETURNING id",
-                (contact_ids[first], started_at))
+def enroll(first, start, rate, end=None, payer=None):
+    """An enrollment with its first rate row. Returns its id."""
+    cur.execute("INSERT INTO enrollments (contact_id, started_at, ended_at, payer_id) VALUES (%s, %s, %s, %s) RETURNING id",
+                (contact_ids[first], start, end, contact_ids[payer] if payer else None))
+    enrollment_id = cur.fetchone()[0]
     cur.execute("INSERT INTO enrollment_rates (enrollment_id, effective_from, rate_id) VALUES (%s, %s, %s)",
-                (cur.fetchone()[0], started_at, rate))
+                (enrollment_id, start, rate))
+    return enrollment_id
+
+
+def demo_rate(name, amount, unit="per_hour", **monthly):
+    r = requests.post(f"{API}/rates/", json={"name": name, "amount": amount, "unit": unit, **monthly})
+    r.raise_for_status()
+    return r.json()["id"]
+
+
+def nth(days, n, since):
+    """The nth day on or after `since`."""
+    later = [d for d in days if d >= since]
+    return later[n] if n < len(later) else None
 
 
 def add_booking(attendee, payer, start, minutes, status="confirmed", charge=None, priced=True,
@@ -359,97 +375,126 @@ def add_booking(attendee, payer, start, minutes, status="confirmed", charge=None
           contact_ids[payer], contact_ids[attendee]))
 
 
-# A parent paying for two children, both hourly
-new_contact("Parent", "parent@example.com")
-for child in ("Kid1", "Kid2"):
-    new_contact(child, None)
-    enroll(child, at(billed_month, 0), rate_id(60, "per_hour"))
-    cur.execute("INSERT INTO contact_managers (manager_id, managed_id) VALUES (%s, %s)",
-                (contact_ids["Parent"], contact_ids[child]))
-    cur.execute("UPDATE enrollments SET payer_id = %s WHERE contact_id = %s",
-                (contact_ids["Parent"], contact_ids[child]))
+monthly_rate = demo_rate("Demo monthly rate", 300, "per_month", included_minutes=240, overage_amount=70)
+rate_a = demo_rate("Demo hourly rate A", 60)
+rate_b = demo_rate("Demo hourly rate B", 65)
 
-# A subscriber: 4 hours a month, renewing on the 5th
-r = requests.post(f"{API}/rates/", json={"name": "Monthly, 4 hours", "amount": 300, "unit": "per_month",
-                                          "included_minutes": 240, "overage_amount": 70})
-r.raise_for_status()
+# Two regulars paying for themselves: Jane on Mondays, John on Tuesdays. Two months back, Jane's
+# invoice is voided and John's is left unpaid.
+for day in weekly(0, three_back):
+    add_booking("Jane", "Jane", at(day, 16), 60)
+for day in weekly(1, three_back):
+    add_booking("John", "John", at(day, 17), 90)
+
+# A subscriber paying for themselves: 4 hours a month from the 5th of last month, Wed and Fri 3pm
 new_contact("Subscriber", "subscriber@example.com")
 sub_start = at(last_month.replace(day=5), 0)
-enroll("Subscriber", sub_start, r.json()["id"])
+enroll("Subscriber", sub_start, monthly_rate)
+for weekday in (2, 4):
+    for day in weekly(weekday, sub_start.astimezone(tz).date()):
+        add_booking("Subscriber", "Subscriber", at(day, 15), 60)
 
-# A guest with no enrollment
-new_contact("Guest", "guest@example.com")
+# A payer with only an invoice item
+new_contact("Payer", "payer@example.com")
 
-# Weekly regulars: attendee, payer, weekday (0 = Monday), hour, minute, minutes
-regulars = [
-    ("Jane", "Jane", 0, 16, 0, 60),
-    ("John", "John", 1, 17, 0, 90),
-    ("Kid1", "Parent", 3, 18, 0, 60),
-    ("Kid2", "Parent", 3, 19, 0, 60),
-    ("Subscriber", "Subscriber", 2, 15, 0, 60),
-    ("Subscriber", "Subscriber", 4, 15, 0, 60),
-]
-# Exceptions by (attendee, nth session last month): status and charge
-exceptions = {
-    ("Jane", 1): ("no_show", None),
-    ("John", 2): ("cancelled", 40),       # late-cancel fee
-    ("Kid1", 0): ("cancelled", None),     # not billed
-    ("Kid2", 3): ("confirmed", 0),        # waived
+# One parent paying for four kids, each billed a different way
+new_contact("Parent", "parent@example.com")
+for kid in ("Kid1", "Kid2", "Kid3", "Kid4"):
+    new_contact(kid, None)
+    cur.execute("INSERT INTO contact_managers (manager_id, managed_id) VALUES (%s, %s)",
+                (contact_ids["Parent"], contact_ids[kid]))
+
+# Kid1: hourly from three months back, rate goes from $60 to $65 last month. Wednesdays 5pm.
+kid1_enrollment = enroll("Kid1", at(three_back, 0), rate_a, payer="Parent")
+cur.execute("INSERT INTO enrollment_rates (enrollment_id, effective_from, rate_id) VALUES (%s, %s, %s)",
+            (kid1_enrollment, at(last_month, 0), rate_b))
+kid1_days = list(weekly(2, three_back))
+# (status, charge, description) by date
+kid1_exceptions = {
+    nth(kid1_days, 1, two_back): ("no_show", None, "Didn't show; billed in full"),
+    nth(kid1_days, 0, last_month): ("cancelled", 30, "Cancelled an hour before; late-cancel fee"),
+    nth(kid1_days, 1, last_month): ("cancelled", None, "Cancelled a week ahead; not billed"),
+    nth(kid1_days, 2, last_month): ("confirmed", 0, "Waived: technical issues on our side"),
 }
-# Descriptions by (attendee, nth session last month)
-descriptions = {
-    ("Jane", 1): "Didn't show, no message",
-    ("John", 2): "Cancelled an hour before",
-    ("Kid2", 3): "Waived: technical issues on our side",
-}
-for attendee, payer, weekday, hour, minute, minutes in regulars:
-    # The subscriber's sessions start with the subscription
-    first_day = sub_start.astimezone(tz).date() if attendee == "Subscriber" else billed_month
-    n = 0
-    for day in weekly(weekday, first_day):
-        status, charge, description = "confirmed", None, None
-        if day >= last_month:
-            status, charge = exceptions.get((attendee, n), (status, charge))
-            description = descriptions.get((attendee, n))
-            n += 1
-        add_booking(attendee, payer, at(day, hour, minute), minutes, status, charge,
-                    description=description)
+for day in kid1_days:
+    status, charge, description = kid1_exceptions.get(day, ("confirmed", None, None))
+    add_booking("Kid1", "Parent", at(day, 17), 60, status, charge, description=description)
 
-# The guest: a lesson with no price yet
-add_booking("Guest", "Guest", at(last_month.replace(day=17), 12), 60, priced=False)
+# Kid2: subscription from the 5th two months back, Tuesdays 4pm for 90 minutes, so each cycle goes
+# over the allowance. One cancelled session in the second cycle still uses allowance.
+kid2_start = two_back.replace(day=5)
+kid2_enrollment = enroll("Kid2", at(kid2_start, 0), monthly_rate, payer="Parent")
+kid2_days = list(weekly(1, kid2_start))
+kid2_cancelled = nth(kid2_days, 1, last_month.replace(day=5))
+for day in kid2_days:
+    status = "cancelled" if day == kid2_cancelled else "confirmed"
+    add_booking("Kid2", "Parent", at(day, 16), 90, status)
+
+# Kid3: not enrolled, and no price on the sessions: shows "needs a price" last month
+for day in (last_month.replace(day=7), last_month.replace(day=21)):
+    add_booking("Kid3", "Parent", at(day, 11), 60, priced=False)
+
+# Kid4: enrolled three months back, left, came back last month at another rate. Sessions in
+# between have no enrollment, so they bill at the link's price. Fridays 4pm.
+enroll("Kid4", at(three_back, 0), rate_a, end=at(two_back, 0), payer="Parent")
+enroll("Kid4", at(last_month, 0), rate_b, payer="Parent")
+for day in weekly(4, three_back):
+    add_booking("Kid4", "Parent", at(day, 16), 60)
 conn.commit()
 cur.close()
 conn.close()
 
-# Invoice items last month: a family fee, and a credit for one client
-for body in [
-    {"payer_id": contact_ids["Parent"], "description": "Workbooks", "amount": 35},
-    {"payer_id": contact_ids["Jane"], "attendee_id": contact_ids["Jane"],
-     "description": "Goodwill credit", "amount": -20},
-]:
-    r = requests.post(f"{API}/invoice-items/", json={**body, "issued_at": at(last_month.replace(day=15), 12).isoformat()})
+# Invoice items. A payer-level one goes on the calendar invoice; one for the subscribed kid rides
+# the subscription invoice; a credit for Kid1; one for a payer with nothing else.
+invoice_items = [
+    {"payer_id": contact_ids["Parent"], "description": "Demo materials", "amount": 25,
+     "issued_at": at(two_back.replace(day=15), 12).isoformat()},
+    {"payer_id": contact_ids["Parent"], "attendee_id": contact_ids["Kid2"],
+     "description": "Demo workbook", "amount": 15, "issued_at": at(two_back.replace(day=20), 12).isoformat()},
+    {"payer_id": contact_ids["Parent"], "attendee_id": contact_ids["Kid1"],
+     "description": "Demo credit", "amount": -10, "issued_at": at(last_month.replace(day=10), 12).isoformat()},
+    {"payer_id": contact_ids["Payer"], "description": "Demo item", "amount": 35,
+     "issued_at": at(last_month.replace(day=15), 12).isoformat()},
+]
+for body in invoice_items:
+    requests.post(f"{API}/invoice-items/", json=body).raise_for_status()
+
+# Three and two months back are billed: finalized and paid, Jane's voided and John's left unpaid
+# two months back. Invoices with sessions needing a price can't be finalized, so they stay drafts.
+for month in (three_back, two_back):
+    r = requests.post(f"{API}/invoices/calendar", json={"cycle": at(month.replace(day=15), 12).isoformat()})
     r.raise_for_status()
+    for invoice in r.json():
+        if invoice["unpriced_count"] > 0:
+            continue
+        url = f"{API}/invoices/{invoice['id']}"
+        requests.put(f"{url}/status", json={"status": "finalized"}).raise_for_status()
+        if month == two_back and invoice["payer_id"] == contact_ids["Jane"]:
+            # Voided: its sessions are unbilled again and show as missed
+            requests.put(f"{url}/status", json={"status": "void"}).raise_for_status()
+        elif not (month == two_back and invoice["payer_id"] == contact_ids["John"]):
+            requests.put(f"{url}/payment", json={"payment_status": "paid"}).raise_for_status()
 
-# The month before last is billed: finalized and paid, except one left unpaid and one voided
-r = requests.post(f"{API}/invoices/calendar", json={"cycle": at(billed_month.replace(day=15), 12).isoformat()})
-r.raise_for_status()
-for invoice in r.json():
-    url = f"{API}/invoices/{invoice['id']}"
+# Kid2's first two cycles are billed: the first is the fee only; the second is the fee plus the
+# first cycle's sessions (with overage) and the workbook. The third is left as missed.
+for cycle in (two_back.replace(day=15), last_month.replace(day=15)):
+    r = requests.post(f"{API}/invoices/subscription", json={
+        "enrollment_id": kid2_enrollment, "cycle": at(cycle, 12).isoformat(),
+    })
+    r.raise_for_status()
+    url = f"{API}/invoices/{r.json()['id']}"
     requests.put(f"{url}/status", json={"status": "finalized"}).raise_for_status()
-    if invoice["payer_id"] == contact_ids["John"]:
-        # Voided: its sessions are unbilled again and show as missed
-        requests.put(f"{url}/status", json={"status": "void"}).raise_for_status()
-    elif invoice["payer_id"] != contact_ids["Parent"]:
-        requests.put(f"{url}/payment", json={"payment_status": "paid"}).raise_for_status()
+    requests.put(f"{url}/payment", json={"payment_status": "paid"}).raise_for_status()
 
-# A session logged after its month was billed: shows as missed
+# A session logged after its cycle was billed. It goes on the next subscription draft as a late
+# line, unpriced until Set price.
 conn = psycopg2.connect(DB_URL)
 cur = conn.cursor()
-add_booking("Jane", "Jane", at(billed_month.replace(day=28), 11), 60)
+add_booking("Kid2", "Parent", at(two_back.replace(day=24), 10), 60, description="Extra session, logged late")
 conn.commit()
 cur.close()
 conn.close()
 
-print(f"Billing data seeded: {billed_month:%B} billed, {last_month:%B} to draft")
+print(f"Billing data seeded: {three_back:%B} and {two_back:%B} billed, {last_month:%B} to draft")
 print("Note: these have fake google_event_id values — reschedule/cancel on them will")
 print("fail without a real GOOGLE_SERVICE_ACCOUNT_JSON configured in .env.")
